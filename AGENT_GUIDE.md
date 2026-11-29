@@ -110,7 +110,9 @@ vllm serve /path/to/Qwen3.8-27B-HF-INT4-G16-BC \
 ### Runtime Environment Knobs
 - `HF_INT4_G16_MODE`:
   - unset / `w4a16` (strict default): uniform W4A16 precision across all batch sizes.
-  - `auto`: native Xe2 fused-FWHT W4A16 for physical `M in {1, 2, 3, 4}` and native Xe2 INT8 XMX DPAS W4A8 for `M >= 5`. Use this for maximum prefill throughput (`1.28x` at 8K vs GPTQ).
+  - `auto`: native Xe2 fused-FWHT W4A16 for physical `M in [1, 8]` and native Xe2 INT8 XMX DPAS W4A8 for `M >= 9`. Use this for maximum prefill throughput (`1.28x` at 8K vs GPTQ). The default `w4a16` runs `M > 8` on Triton and logs it once.
+- `HF_INT4_G16_BACKEND`: `auto` (default) falls back to Triton when a layer cannot run natively and logs the cause once; `native` raises instead; `triton` forces the reference kernels.
+- Full-H GPTQ checkpoints (`quantize_gptq.py`, `convert_hf_int4_g16.py --packed-from`, `tensor_sha256_manifest.json`): see the README section "Full-H GPTQ Checkpoints (v2)".
 - `HF_INT4_G16_BIASCORR_MODE`:
   - `default`: load serialized `.bias_corr` tensors.
   - `off`: pass true `NULL` pointer to kernels (data-free ablation on the exact same checkpoint).
