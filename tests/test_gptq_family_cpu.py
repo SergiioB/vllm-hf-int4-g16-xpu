@@ -97,6 +97,20 @@ def test_llama_quantize_then_export_with_packed_from(tmp_path):
     assert tensor_manifest.verify_manifest(out, pack_unpack=True)["tensor_count"] == len(exported)
 
 
+def test_tiny_llama_scoreboard_is_pinned(tmp_path):
+    """Pins the solver's math.  These KL values come from the research script v2_gptq_family.py on the same
+    inputs and were identical (8 decimals) on torch 2.13 / Python 3.14 and torch 2.14 / Python 3.12.  A change
+    in damping, block size, group choice or rotation moves them by far more than the 2% allowed here."""
+    src, _ = make_llama(tmp_path / "bf16")
+    _, res = quantize(src, tmp_path / "stage", random_corpus(tmp_path / "corpus.pt", 96))
+    got = {arm: (res["results"][arm]["wt2"]["kl"], res["results"][arm]["code"]["kl"]) for arm in ARMS}
+    want = {"BF16_reference": (0.0, 0.0), "RTN_W4A16": (0.03988847, 0.03841171),
+            "V2_GPTQ_W4A16": (0.01070507, 0.010756), "V2_GPTQ_W4A8": (0.01112157, 0.01117251)}
+    assert got["BF16_reference"] == (0.0, 0.0)
+    for arm in ARMS[1:]:
+        assert got[arm] == pytest.approx(want[arm], rel=0.02), arm
+
+
 def test_resume_file_loads_and_gives_the_same_scoreboard(tmp_path):
     src, _ = make_llama(tmp_path / "bf16")
     corpus = random_corpus(tmp_path / "corpus.pt", 96)
