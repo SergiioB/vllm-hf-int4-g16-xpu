@@ -41,10 +41,13 @@ BLOCK2D_ALIGN = 64
 BLOCK2D_MIN_WIDTH = 64
 BLOCK2D_MAX_EXTENT = 1 << 24
 INT32_MAX = (1 << 31) - 1
-# W4A8 DPAS sums int8 activations (|a| <= 127) times int8 weights q*u (|q*u| <= 8*16) in INT32:
-# K * 127 * 128 <= INT32_MAX gives K <= 132,104; 132,096 is the largest multiple of 64 below it.
+# W4A8 DPAS sums int8 activations times int8 weights q*u (|q*u| <= 8*16 = 128) in INT32.  The bound
+# must hold for the full int8 range [-128, 127] a caller-owned activation may carry (see
+# ``dpas_native_fixed``), not only for the ActQ range [-127, 127]:
+# K * 128 * 128 <= INT32_MAX gives K <= 131,071; 131,008 is the largest multiple of 64 below it
+# (131008 * 128 * 128 = 2,146,435,072).
 # W4A16 accumulates in FP32 and has no K bound; it shares this one so a single limit is enforced.
-NATIVE_K_MAX = 132096
+NATIVE_K_MAX = 131008
 
 
 def block2d_surface_error(name: str, address: int, width: int, height: int, pitch: int) -> str | None:

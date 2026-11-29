@@ -66,10 +66,11 @@ def stubs(monkeypatch):
 
 def test_native_k_max_is_the_int32_accumulation_bound():
     k_max = native_l0.NATIVE_K_MAX
-    assert k_max == 132096
+    assert k_max == 131008
     assert k_max % 64 == 0
-    # W4A8 sums |int8 activation| <= 127 times |q*u| <= 8*16 per term in INT32.
-    assert k_max * 127 * 128 <= native_l0.INT32_MAX < (k_max + 64) * 127 * 128
+    # W4A8 sums an int8 activation in [-128, 127] times |q*u| <= 8*16 per term in INT32.  A caller-owned
+    # int8 tensor may hold -128, so the bound uses 128, not the ActQ clamp 127.
+    assert k_max * 128 * 128 <= native_l0.INT32_MAX < (k_max + 64) * 128 * 128
 
 
 def test_cpp_and_python_agree_on_the_k_bound_and_no_old_bound_remains():
@@ -91,7 +92,7 @@ def test_widths_up_to_the_bound_are_not_rejected(stubs, k, mode):
 def test_w4a8_rejects_a_width_above_the_bound(stubs):
     ran, _ = stubs
     x, qp, up, d, signs = _case(4, native_l0.NATIVE_K_MAX + 64)
-    with pytest.raises(ValueError, match="132096"):
+    with pytest.raises(ValueError, match="131008"):
         ops.hf_int4_g16_linear(x, qp, up, d, signs, backend="triton", mode="w4a8")
     assert ran == []
 
@@ -150,12 +151,56 @@ def test_w4a16_above_eight_rows_reports_the_triton_fallback_once(stubs, native_a
         ops.hf_int4_g16_linear(x, qp, up, d, signs, backend="native", mode="w4a16")
 
 
-@pytest.mark.parametrize("m,expected", [(8, "native_w4a16"), (9, "native_w4a8")])
-def test_auto_mode_switches_from_w4a16_to_w4a8_above_eight_rows(stubs, native_accepts_everything, m, expected):
+@pytest.mark.parametrize("m,expected", [
+    (1, "native_w4a16"), (4, "native_w4a16"), (5, "native_w4a8"), (8, "native_w4a8"), (9, "native_w4a8")])
+def test_auto_mode_defaults_to_the_020_policy_w4a16_up_to_four_rows(
+        stubs, native_accepts_everything, monkeypatch, m, expected):
+    monkeypatch.delenv("HF_INT4_G16_DECODE_MAX_M", raising=False)
     ran, log = stubs
     x, qp, up, d, signs = _case(m, 128)
     ops.hf_int4_g16_linear(x, qp, up, d, signs, backend="auto", mode="auto")
     assert ran == [expected] and log.messages == []
+
+
+@pytest.mark.parametrize("m,expected", [
+    (4, "native_w4a16"), (5, "native_w4a16"), (8, "native_w4a16"), (9, "native_w4a8")])
+def test_auto_mode_opt_in_decode_max_m_8_runs_w4a16_up_to_eight_rows(
+        stubs, native_accepts_everything, monkeypatch, m, expected):
+    monkeypatch.setenv("HF_INT4_G16_DECODE_MAX_M", "8")
+    ran, log = stubs
+    x, qp, up, d, signs = _case(m, 128)
+    ops.hf_int4_g16_linear(x, qp, up, d, signs, backend="auto", mode="auto")
+    assert ran == [expected] and log.messages == []
+
+
+@pytest.mark.parametrize("raw", ["", "0", "1", "5", "9", "16", "04", "8.0", " 8", "eight", "-4"])
+def test_decode_max_m_rejects_every_value_but_4_and_8(stubs, native_accepts_everything, monkeypatch, raw):
+    ran, _ = stubs
+    monkeypatch.setenv("HF_INT4_G16_DECODE_MAX_M", raw)
+    with pytest.raises(ValueError, match="HF_INT4_G16_DECODE_MAX_M"):
+        ops.decode_max_m()
+    x, qp, up, d, signs = _case(2, 128)
+    with pytest.raises(ValueError, match="HF_INT4_G16_DECODE_MAX_M"):
+        ops.hf_int4_g16_linear(x, qp, up, d, signs, backend="auto", mode="auto")
+    assert ran == []
+
+
+def test_decode_max_m_follows_the_environment_on_every_call(monkeypatch):
+    monkeypatch.delenv("HF_INT4_G16_DECODE_MAX_M", raising=False)
+    assert ops.decode_max_m() == 4
+    monkeypatch.setenv("HF_INT4_G16_DECODE_MAX_M", "8")
+    assert ops.decode_max_m() == 8
+    monkeypatch.setenv("HF_INT4_G16_DECODE_MAX_M", "4")
+    assert ops.decode_max_m() == 4
+
+
+def test_forced_w4a16_is_not_limited_by_decode_max_m(stubs, native_accepts_everything, monkeypatch):
+    # The flag only moves the ``auto`` switch point; a caller that forces W4A16 gets the native decode up to 8 rows.
+    monkeypatch.delenv("HF_INT4_G16_DECODE_MAX_M", raising=False)
+    ran, _ = stubs
+    x, qp, up, d, signs = _case(8, 128)
+    ops.hf_int4_g16_linear(x, qp, up, d, signs, backend="auto", mode="w4a16")
+    assert ran == ["native_w4a16"]
 
 
 def _experts(e=2, n=16, k=128):

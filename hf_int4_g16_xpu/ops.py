@@ -17,6 +17,9 @@ extension loader.
 """
 from __future__ import annotations
 
+import functools
+import os
+
 import torch
 
 from . import kernels_triton as tk
@@ -25,6 +28,30 @@ from .format import had_block_for_k
 
 # Largest M the fused native W4A16 decode kernels cover (hf_decode_fused_m1..m8).
 NATIVE_DECODE_MAX_M = 8
+
+# Largest M that ``mode='auto'`` sends to the fused W4A16 decode.  Larger batches use W4A8 DPAS.
+# 4 is the 0.2.0 policy: on a B70 the W4A8 DPAS kernel is faster than the 8-row W4A16 decode at
+# M = 8 (164 us against 253 us per call, measured), so 8 is an explicit opt-in.
+DECODE_MAX_M_ENV = "HF_INT4_G16_DECODE_MAX_M"
+DECODE_MAX_M_DEFAULT = 4
+DECODE_MAX_M_ALLOWED = (4, 8)
+
+
+@functools.lru_cache(maxsize=None)
+def _parse_decode_max_m(raw: str | None) -> int:
+    if raw is None:
+        return DECODE_MAX_M_DEFAULT
+    for allowed in DECODE_MAX_M_ALLOWED:
+        if raw == str(allowed):
+            return allowed
+    raise ValueError(
+        f"hf_int4_g16: {DECODE_MAX_M_ENV}={raw!r}, expected one of "
+        f"{[str(a) for a in DECODE_MAX_M_ALLOWED]} (default {DECODE_MAX_M_DEFAULT})")
+
+
+def decode_max_m() -> int:
+    """Validated ``HF_INT4_G16_DECODE_MAX_M``: the largest M that ``mode='auto'`` runs as W4A16 decode."""
+    return _parse_decode_max_m(os.environ.get(DECODE_MAX_M_ENV))
 
 
 def _validate_linear_inputs(
@@ -135,7 +162,7 @@ def _linear2d_impl(
     if m == 0:
         return torch.empty((0, n), device=x.device, dtype=x.dtype)
     if mode == "auto":
-        mode = "w4a16" if m <= NATIVE_DECODE_MAX_M else "w4a8"
+        mode = "w4a16" if m <= decode_max_m() else "w4a8"
     if mode not in ("w4a16", "w4a8"):
         raise ValueError(f"unknown mode {mode}")
     if mode == "w4a8" and k > native_l0.NATIVE_K_MAX:
@@ -165,8 +192,7 @@ def _linear2d_impl(
                 f"native backend has no W4A16 kernel for M={m} > {NATIVE_DECODE_MAX_M}")
         native_l0.log_triton_fallback_once(
             ("w4a16_m_above_decode_max",),
-            f"W4A16 with M={m} > {NATIVE_DECODE_MAX_M} has no native kernel; "
-            "HF_INT4_G16_MODE=auto runs native INT8 W4A8 for those batches")
+            f"forced W4A16 with M={m} > {NATIVE_DECODE_MAX_M} has no native kernel; Triton runs it")
     elif backend == "auto":
         native_l0.log_triton_fallback_once(
             (mode, n, k, str(x.dtype)), f"mode={mode}, N={n}, K={k}: {unsupported}")
@@ -211,8 +237,10 @@ def hf_int4_g16_linear2d(
 ) -> torch.Tensor:
     """Compute one quantized linear for rank-2 ``x``.
 
-    ``mode='auto'`` uses fused W4A16 decode for M in [1,8] and W4A8 for
-    larger batches.  ``mode='w4a16'`` or ``'w4a8'`` forces the math path.
+    ``mode='auto'`` uses fused W4A16 decode for M up to ``HF_INT4_G16_DECODE_MAX_M``
+    (4 by default, 8 on request) and W4A8 DPAS for larger batches.  ``mode='w4a16'``
+    or ``'w4a8'`` forces the math path; forced W4A16 uses the native decode for M up
+    to 8.
     """
     if torch.compiler.is_compiling():
         return _linear2d_custom(x, q_pack, u_pack, d_row, signs, bias, bias_corr, backend, mode)

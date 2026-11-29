@@ -579,6 +579,25 @@ def test_w4a8_rejects_k_above_int32_bound():
         hf_int4_g16_linear(x.to(DEV), *args, backend="triton", mode="w4a8")
 
 
+@pytest.mark.parametrize("m", [8, 16, 32])
+@pytest.mark.parametrize("act", [127, -128])
+def test_dpas_int32_accumulation_is_exact_at_the_k_bound(m, act):
+    # Worst case at K = NATIVE_K_MAX: every weight is q*u = -8*16 = -128 and every int8 activation
+    # is the saturated value (127, or the raw -128 a caller-owned tensor may hold).  The INT32 sum
+    # must equal act * -128 * K exactly; for act = -128 it is 2,146,435,072, 1,048,575 below INT32_MAX.
+    k, n = native_l0.NATIVE_K_MAX, 32
+    qp, up = pack_native_words(torch.zeros((n, k), dtype=torch.uint8),
+                               torch.full((n, k // 16), 15, dtype=torch.uint8))
+    xi8 = torch.full((m, k), act, dtype=torch.int8, device=DEV)
+    got = native_l0.dpas_native_fixed(xi8, torch.ones(m, device=DEV), qp.to(DEV), up.to(DEV),
+                                      torch.ones(n, device=DEV), write_i32=True)
+    sync()
+    want = act * -128 * k
+    assert abs(want) <= native_l0.INT32_MAX
+    assert got.shape == (m, n) and got.dtype == torch.int32
+    assert bool((got.cpu() == want).all()), f"M={m} act={act}: {got.cpu().unique().tolist()[:4]} != {want}"
+
+
 def test_admit_module_hashes_once_and_launches_never_reread_binary(tmp_path, monkeypatch):
     # Admit private copies of both zebins (256-GRF prefill, 128-GRF decode), then
     # delete them.  Any launch that still re-read (or re-hashed) a file would fail

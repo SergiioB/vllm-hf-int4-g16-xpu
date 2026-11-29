@@ -50,7 +50,7 @@ from .moe_admission import (
     is_expert_packed_name,
     parse_moe_manifest,
 )
-from .ops import hf_int4_g16_linear
+from .ops import decode_max_m, hf_int4_g16_linear
 
 logger = init_logger("vllm.hf_int4_g16_xpu")
 
@@ -707,6 +707,7 @@ class HFInt4G16LinearMethod(LinearMethodBase):
         layer.hf_backend = os.environ.get("HF_INT4_G16_BACKEND", "auto")
         layer.hf_biascorr_mode = biascorr_mode()
         layer.hf_linear_mode = linear_mode()
+        decode_max_m()  # reject an invalid HF_INT4_G16_DECODE_MAX_M at load time, not on the first forward
 
         # Preserve global output sizes before vLLM TP division where available.
         global_sizes = getattr(layer, "output_sizes", None)

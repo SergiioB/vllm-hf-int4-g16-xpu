@@ -67,8 +67,9 @@ std::string hex_ptr(const void* p) {
   return oss.str();
 }
 
-// Same bound as native_l0.NATIVE_K_MAX: W4A8 INT32 sums of 127 * 128 per term.
-constexpr int64_t kNativeKMax = 132096;
+// Same bound as native_l0.NATIVE_K_MAX: W4A8 INT32 sums of at most 128 * 128 per term
+// (full int8 activation range [-128, 127] times |q*u| <= 128).
+constexpr int64_t kNativeKMax = 131008;
 
 inline uint32_t rotr32(uint32_t x, uint32_t n) {
   return (x >> n) | (x << (32 - n));
