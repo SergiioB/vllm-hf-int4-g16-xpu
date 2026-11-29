@@ -144,6 +144,11 @@ def moe_pair_gemm(
             x, expert_ids, experts.signs, experts.q_pack, experts.u_pack, experts.d_row,
             experts.bias_corr, in_div, out_dtype == torch.float32,
         )
+    if backend == "auto":
+        native_l0.log_triton_fallback_once(
+            ("moe", experts.n, experts.k, str(x.dtype), str(out_dtype)),
+            f"routed experts N={experts.n}, K={experts.k}, activation {x.dtype}, output {out_dtype}: "
+            "native MoE preconditions not met")
     if not x.is_contiguous() or not expert_ids.is_contiguous():
         raise ValueError("MoE activations and expert ids must be contiguous")
     out = torch.empty((pairs, experts.n), device=x.device, dtype=out_dtype)

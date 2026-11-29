@@ -7,7 +7,7 @@ Backends:
 * ``auto``: native when its exact preconditions hold, otherwise Triton.
 
 A caller may force ``backend='native'``; unsupported shapes then raise instead
-of silently falling back.
+of falling back.  Under ``auto`` every Triton fallback logs its cause once.
 
 The rank-2 entry point is also registered as a PyTorch custom operator.  This
 is essential in vLLM's default fullgraph compilation mode: Dynamo treats the
@@ -22,6 +22,9 @@ import torch
 from . import kernels_triton as tk
 from . import native_l0
 from .format import had_block_for_k
+
+# Largest M the fused native W4A16 decode kernels cover (hf_decode_fused_m1..m8).
+NATIVE_DECODE_MAX_M = 8
 
 
 def _validate_linear_inputs(
@@ -102,10 +105,10 @@ def _validate_linear_inputs(
     return int(m), int(k), n
 
 
-def _native_ok(x2: torch.Tensor, q_pack: torch.Tensor, u_pack: torch.Tensor,
-               d_row: torch.Tensor, signs: torch.Tensor, n: int,
-               model_bias: torch.Tensor | None, bias_corr: torch.Tensor | None, mode: str) -> bool:
-    return native_l0.native_supported(
+def _native_unsupported(x2: torch.Tensor, q_pack: torch.Tensor, u_pack: torch.Tensor,
+                        d_row: torch.Tensor, signs: torch.Tensor, n: int,
+                        model_bias: torch.Tensor | None, bias_corr: torch.Tensor | None, mode: str) -> str | None:
+    return native_l0.native_unsupported_reason(
         x2, n, bias_present=model_bias is not None,
         signs=signs, q_pack=q_pack, u_pack=u_pack, d_row=d_row, bias_corr=bias_corr, dpas=mode == "w4a8",
     )
@@ -132,32 +135,41 @@ def _linear2d_impl(
     if m == 0:
         return torch.empty((0, n), device=x.device, dtype=x.dtype)
     if mode == "auto":
-        mode = "w4a16" if m <= 8 else "w4a8"
+        mode = "w4a16" if m <= NATIVE_DECODE_MAX_M else "w4a8"
     if mode not in ("w4a16", "w4a8"):
         raise ValueError(f"unknown mode {mode}")
-    if mode == "w4a8" and k > 17408:
-        raise ValueError(f"K={k} exceeds the safe W4A8 INT32 accumulation bound 17408")
+    if mode == "w4a8" and k > native_l0.NATIVE_K_MAX:
+        raise ValueError(f"K={k} exceeds the safe W4A8 INT32 accumulation bound {native_l0.NATIVE_K_MAX}")
     if backend not in ("auto", "native", "triton"):
         raise ValueError(f"unknown backend {backend}")
 
-    native_ok = _native_ok(x, q_pack, u_pack, d_row, signs, n, bias, bias_corr, mode)
+    unsupported = _native_unsupported(x, q_pack, u_pack, d_row, signs, n, bias, bias_corr, mode)
+    native_ok = unsupported is None
     use_native = backend == "native" or (backend == "auto" and native_ok)
     if backend == "native" and not native_ok:
         raise RuntimeError(
             "native HF-INT4-G16 preconditions not met "
             f"(dtype={x.dtype}, contiguous={x.is_contiguous()}, M={m}, N={n}, K={k}, "
-            f"model_bias={bias is not None}); choose backend='triton' explicitly"
+            f"model_bias={bias is not None}): {unsupported}; choose backend='triton' explicitly"
         )
 
     if use_native:
-        if mode == "w4a16" and m <= 8:
+        if mode == "w4a16" and m <= NATIVE_DECODE_MAX_M:
             return native_l0.decode_native(x, signs, q_pack, u_pack, d_row, bias_corr)
         # The native prefill chain is W4A8.  W4A16 forced mode for other M is
         # deliberately not approximated as W4A8.
         if mode == "w4a8":
             return native_l0.w4a8_native(x, signs, q_pack, u_pack, d_row, bias_corr)
         if backend == "native":
-            raise RuntimeError(f"native backend has no W4A16 kernel for M={m}")
+            raise RuntimeError(
+                f"native backend has no W4A16 kernel for M={m} > {NATIVE_DECODE_MAX_M}")
+        native_l0.log_triton_fallback_once(
+            ("w4a16_m_above_decode_max",),
+            f"W4A16 with M={m} > {NATIVE_DECODE_MAX_M} has no native kernel; "
+            "HF_INT4_G16_MODE=auto runs native INT8 W4A8 for those batches")
+    elif backend == "auto":
+        native_l0.log_triton_fallback_once(
+            (mode, n, k, str(x.dtype)), f"mode={mode}, N={n}, K={k}: {unsupported}")
 
     if mode == "w4a16":
         return tk.w4a16_linear(x, q_pack, u_pack, d_row, signs, bias, bias_corr, x.dtype)

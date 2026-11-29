@@ -67,6 +67,9 @@ std::string hex_ptr(const void* p) {
   return oss.str();
 }
 
+// Same bound as native_l0.NATIVE_K_MAX: W4A8 INT32 sums of 127 * 128 per term.
+constexpr int64_t kNativeKMax = 132096;
+
 inline uint32_t rotr32(uint32_t x, uint32_t n) {
   return (x >> n) | (x << (32 - n));
 }
@@ -359,7 +362,7 @@ void check_common(const torch::Tensor& q, const torch::Tensor& u, const torch::T
   TORCH_CHECK(d.dim() == 1, "d_row must be rank-1");
   TORCH_CHECK(q.size(0) * 8 == u.size(0) * 64, "q/u K mismatch");
   TORCH_CHECK(q.size(1) == u.size(1) && q.size(1) == d.numel(), "q/u/D N mismatch");
-  TORCH_CHECK(q.size(0) * 8 <= 17408, "K exceeds INT32-accumulation bound 17408");
+  TORCH_CHECK(q.size(0) * 8 <= kNativeKMax, "K exceeds INT32-accumulation bound ", kNativeKMax);
   check_packed_weight_surface(q.data_ptr(), q.size(0), q.size(1));
   check_aligned("q_pack", q.data_ptr());
   check_aligned("u_pack", u.data_ptr());
@@ -425,7 +428,7 @@ void fwht_actq(torch::Tensor x, torch::Tensor signs, torch::Tensor xi8, torch::T
   check_int32("M", x.size(0));
   check_int32("K", x.size(1));
   int M = (int)x.size(0), K = (int)x.size(1);
-  TORCH_CHECK(K % 64 == 0 && K <= 17408, "native fwht_actq requires K%64==0 and K<=17408");
+  TORCH_CHECK(K % 64 == 0 && K <= kNativeKMax, "native fwht_actq requires K%64==0 and K<=", kNativeKMax);
   TORCH_CHECK(signs.numel() == K, "signs length ", signs.numel(), " != K ", K);
   TORCH_CHECK(xi8.numel() == x.numel(), "xi8 output numel mismatch");
   TORCH_CHECK(sx.numel() == M, "sx length ", sx.numel(), " != M ", M);
@@ -472,7 +475,7 @@ torch::Tensor dpas_w4a8(torch::Tensor xi8, torch::Tensor sx, torch::Tensor q, to
   check_int32("N", q.size(1));
   int M = (int)xi8.size(0), K = (int)xi8.size(1), N = (int)q.size(1);
   TORCH_CHECK(K == q.size(0) * 8, "xi8/q K mismatch");
-  TORCH_CHECK(K % 64 == 0 && K <= 17408, "native dpas requires K%64==0 and K<=17408");
+  TORCH_CHECK(K % 64 == 0 && K <= kNativeKMax, "native dpas requires K%64==0 and K<=", kNativeKMax);
   TORCH_CHECK(sx.numel() == M, "sx length ", sx.numel(), " != M ", M);
   check_aligned("xi8", xi8.data_ptr());
   check_aligned("sx", sx.data_ptr());
@@ -569,7 +572,7 @@ torch::Tensor decode_fused(torch::Tensor x, torch::Tensor signs, torch::Tensor q
   int M = (int)x.size(0), K = (int)x.size(1), N = (int)q.size(1);
   TORCH_CHECK(M >= 1 && M <= 8, "native fused decode supports M in [1,8]");
   TORCH_CHECK(K == q.size(0) * 8, "x/q K mismatch");
-  TORCH_CHECK(K % 64 == 0 && K <= 17408, "native decode requires K%64==0 and K<=17408");
+  TORCH_CHECK(K % 64 == 0 && K <= kNativeKMax, "native decode requires K%64==0 and K<=", kNativeKMax);
   TORCH_CHECK(signs.numel() == K, "signs length ", signs.numel(), " != K ", K);
   check_aligned("x", x.data_ptr());
   check_aligned("signs", signs.data_ptr());

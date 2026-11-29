@@ -1,6 +1,7 @@
 """Runtime builder and Python interface for the zero-copy Level-Zero backend."""
 from __future__ import annotations
 
+import logging
 import os
 from pathlib import Path
 
@@ -14,6 +15,21 @@ _KERNEL_BIN = str(Path(__file__).resolve().parent / "native" / "hf_int4_kernels_
 _DECODE_KERNEL_BIN = str(Path(__file__).resolve().parent / "native" / "hf_int4_kernels_decode128_bmg.bin")
 _ADMITTED_DIGESTS: dict[tuple[int, str], str] = {}
 
+# A child of vLLM's "vllm" logger, so the message reaches vLLM's handlers in the
+# API server and in every engine worker.
+logger = logging.getLogger("vllm.hf_int4_g16_xpu.native")
+_FALLBACKS_LOGGED: set[tuple] = set()
+
+
+def log_triton_fallback_once(key: tuple, why: str) -> None:
+    """Report a Triton fallback under ``backend='auto'``; each distinct ``key`` is logged once."""
+    if key in _FALLBACKS_LOGGED:
+        return
+    _FALLBACKS_LOGGED.add(key)
+    logger.warning(
+        "hf_int4_g16: a layer runs on the Triton fallback instead of the native kernels (%s). "
+        "Logged once per cause; set HF_INT4_G16_BACKEND=native to make this an error.", why)
+
 
 # cl_intel_subgroup_2d_block_io, section 6.13.X.6: behaviour is undefined
 # unless the base address is 64-byte aligned, 64 <= width <= 2^24 bytes, width
@@ -25,6 +41,10 @@ BLOCK2D_ALIGN = 64
 BLOCK2D_MIN_WIDTH = 64
 BLOCK2D_MAX_EXTENT = 1 << 24
 INT32_MAX = (1 << 31) - 1
+# W4A8 DPAS sums int8 activations (|a| <= 127) times int8 weights q*u (|q*u| <= 8*16) in INT32:
+# K * 127 * 128 <= INT32_MAX gives K <= 132,104; 132,096 is the largest multiple of 64 below it.
+# W4A16 accumulates in FP32 and has no K bound; it shares this one so a single limit is enforced.
+NATIVE_K_MAX = 132096
 
 
 def block2d_surface_error(name: str, address: int, width: int, height: int, pitch: int) -> str | None:
@@ -156,8 +176,8 @@ def validate_native_operands(x: torch.Tensor, signs: torch.Tensor | None = None,
     if bias_corr is not None and bias_corr.dtype != torch.float32:
         raise ValueError("bias_corr must be contiguous fp32")
     had_block_for_k(k)
-    if k > 17408:
-        raise ValueError(f"native requires K<=17408, got K={k}")
+    if k > NATIVE_K_MAX:
+        raise ValueError(f"native requires K<={NATIVE_K_MAX}, got K={k}")
     if signs is not None and signs.numel() != k:
         raise ValueError(f"signs length {signs.numel()} != K {k}")
     packed = (q, u, d)
@@ -187,32 +207,42 @@ def validate_native_operands(x: torch.Tensor, signs: torch.Tensor | None = None,
             raise ValueError(f"{name} base pointer is not 16-byte aligned")
 
 
-def native_supported(x: torch.Tensor, n: int, bias_present: bool = False,
-                     signs: torch.Tensor | None = None, q_pack: torch.Tensor | None = None,
-                     u_pack: torch.Tensor | None = None, d_row: torch.Tensor | None = None,
-                     bias_corr: torch.Tensor | None = None, dpas: bool = False) -> bool:
-    """Conservative fast-path gate.  All other cases use the explicit Triton baseline."""
-    if not (x.is_xpu and x.is_contiguous()):
-        return False
+def native_unsupported_reason(x: torch.Tensor, n: int, bias_present: bool = False,
+                              signs: torch.Tensor | None = None, q_pack: torch.Tensor | None = None,
+                              u_pack: torch.Tensor | None = None, d_row: torch.Tensor | None = None,
+                              bias_corr: torch.Tensor | None = None, dpas: bool = False) -> str | None:
+    """Why the native fast path cannot run this call, or None when it can.
+
+    Conservative gate.  Every other case uses the explicit Triton baseline, and
+    the caller reports the reason (see ``ops``) instead of falling back silently.
+    """
+    if not x.is_xpu:
+        return f"activation is on {x.device}, not an XPU"
+    if not x.is_contiguous():
+        return "activation is not contiguous"
     if x.dtype != torch.bfloat16:
-        return False
-    if x.ndim != 2 or x.shape[1] % 64 or x.shape[1] > 17408:
-        return False
+        return f"activation dtype is {x.dtype}, native needs torch.bfloat16"
+    if x.ndim != 2:
+        return f"activation is rank {x.ndim}, native needs rank 2"
+    if x.shape[1] % 64:
+        return f"K={x.shape[1]} is not a multiple of 64"
+    if x.shape[1] > NATIVE_K_MAX:
+        return f"K={x.shape[1]} exceeds the native bound {NATIVE_K_MAX}"
     # Widths the 2D block-io surfaces cannot legally describe (see
     # packed_weight_surface_error) go to the universal Triton kernel.  The DPAS
     # path additionally writes a 2N-byte-wide surface, so it needs N >= 32.
     if n < (32 if dpas else 16) or n % 16:
-        return False
+        return f"N={n} is not a multiple of 16 that is at least {32 if dpas else 16}"
     if signs is not None and q_pack is not None and u_pack is not None and d_row is not None:
         try:
             validate_native_operands(x, signs, q_pack, u_pack, d_row, bias_corr=bias_corr, dpas=dpas)
-        except (TypeError, ValueError):
-            return False
+        except (TypeError, ValueError) as e:
+            return str(e)
     # Native kernels have one bias pointer.  If both a model bias and bias_corr
     # exist, the Triton kernel performs the exact two-term fp32 epilogue.
     if bias_present:
-        return False
-    return True
+        return "the layer has a model bias (native kernels take only one bias pointer)"
+    return None
 
 
 def fwht_actq(x: torch.Tensor, signs: torch.Tensor):

@@ -402,9 +402,10 @@ def test_native_public_validation_rejects_cpu_wrong_lengths_and_overlarge_k():
         native_l0.validate_native_operands(x.cpu(), signs.cpu())
     with pytest.raises(ValueError, match="signs length"):
         native_l0.validate_native_operands(x, signs[:-1], qp, up, d)
-    xbig = torch.zeros((1, 17536), device=DEV, dtype=torch.bfloat16)
-    with pytest.raises(ValueError, match="17408"):
-        native_l0.validate_native_operands(xbig, torch.ones(17536, device=DEV, dtype=torch.int8))
+    kbig = native_l0.NATIVE_K_MAX + 64
+    xbig = torch.zeros((1, kbig), device=DEV, dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match=str(native_l0.NATIVE_K_MAX)):
+        native_l0.validate_native_operands(xbig, torch.ones(kbig, device=DEV, dtype=torch.int8))
 
 
 @pytest.mark.parametrize("case", ["short_q", "mismatched_u", "wrong_device", "narrow_d", "short_signs"])
@@ -547,24 +548,35 @@ def test_triton_packed_tail_guard_canaries_are_not_consumed():
     assert torch.isfinite(got[:, -8:]).all()
 
 
-@pytest.mark.parametrize("m,backend", [(2, "auto"), (2, "triton"), (8, "auto"), (8, "triton")])
-def test_k17536_w4a16_runs_while_w4a8_rejects(m, backend):
-    # K = 137 * 128 is above the W4A8 INT32 accumulation bound (17408).  The
-    # bound belongs to W4A8 only: the FP32-accumulating W4A16 path must work.
-    n, k = 64, 17536
-    _, _, qp, up = logical_packing_case(n=n, k=k, seed=17536)
-    d = torch.rand(n, generator=torch.Generator().manual_seed(17537)).float() * 0.001 + 0.0001
-    x = torch.randn((m, k), generator=torch.Generator().manual_seed(17538)).bfloat16()
+@pytest.mark.parametrize("k", [17536, 19968, 22016])
+@pytest.mark.parametrize("m,mode", [(1, "w4a16"), (4, "w4a16"), (8, "w4a16"), (32, "w4a8")])
+def test_wide_k_native_matches_oracle(k, m, mode):
+    # Muse-Glimmer-30B (K=19968) and Nanbeige4.3-33B (K=22016) down_proj widths, plus the old
+    # K=17536 regression width.  Above 17408 the native path used to refuse: decode fell back
+    # to Triton and W4A8 prefill raised.  Native must now match the FP64 dequantized oracle.
+    n = 64
+    _, _, qp, up = logical_packing_case(n=n, k=k, seed=k)
+    d = torch.rand(n, generator=torch.Generator().manual_seed(k + 1)).float() * 0.001 + 0.0001
+    x = torch.randn((m, k), generator=torch.Generator().manual_seed(k + 2)).bfloat16()
     w = oracle_weight(qp, up, d, k).double()
     want = x.double() @ w.T
     args = (qp.to(DEV), up.to(DEV), d.to(DEV), signs_for_k(k, device=DEV))
-    got = hf_int4_g16_linear(x.to(DEV), *args, backend=backend, mode="w4a16")
+    got = hf_int4_g16_linear(x.to(DEV), *args, backend="native", mode=mode)
     sync()
     rel_l2 = (got.cpu().double() - want).norm() / want.norm()
     assert got.shape == (m, n)
-    assert rel_l2.item() < 0.01, f"K=17536 W4A16 rel_l2={rel_l2.item()}"
-    with pytest.raises(ValueError, match="17408"):
-        hf_int4_g16_linear(x.to(DEV), *args, backend=backend, mode="w4a8")
+    assert rel_l2.item() < (0.01 if mode == "w4a16" else 0.03), f"K={k} M={m} {mode} rel_l2={rel_l2.item()}"
+
+
+def test_w4a8_rejects_k_above_int32_bound():
+    k = native_l0.NATIVE_K_MAX + 64
+    n = 64
+    _, _, qp, up = logical_packing_case(n=n, k=k, seed=7)
+    d = torch.full((n,), 0.001)
+    x = torch.zeros((32, k)).bfloat16()
+    args = (qp.to(DEV), up.to(DEV), d.to(DEV), signs_for_k(k, device=DEV))
+    with pytest.raises(ValueError, match=str(native_l0.NATIVE_K_MAX)):
+        hf_int4_g16_linear(x.to(DEV), *args, backend="triton", mode="w4a8")
 
 
 def test_admit_module_hashes_once_and_launches_never_reread_binary(tmp_path, monkeypatch):
@@ -629,7 +641,7 @@ def test_admit_module_hashes_once_and_launches_never_reread_binary(tmp_path, mon
         real.fwht_dpas_w4a8(x, *ops, None, bogus)
 
 
-@pytest.mark.parametrize("k", [256, 640])
+@pytest.mark.parametrize("k", [256, 640, 22016])
 def test_native_decode_rows_do_not_depend_on_m(k):
     # The fused decode kernels for M = 2..8 must give every row the bits the M = 1 kernel gives it,
     # so a drafted-and-verified token equals the serial token.  This replaces the old M = 3 split
