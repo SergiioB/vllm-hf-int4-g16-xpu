@@ -126,7 +126,7 @@ def test_dense_narrow_or_ragged_surface_is_rejected_native_and_safe_under_auto(n
         assert _rel(got.cpu().float(), _oracle(x, qp, up, d)) < 4e-3
 
 
-@pytest.mark.parametrize("m", [1, 2, 3, 4])
+@pytest.mark.parametrize("m", list(range(1, 9)))
 def test_n16_is_legal_for_decode_but_not_for_the_dpas_output_surface(m):
     """N=16 gives a 64 B weight surface (legal) and a 32 B BF16 output surface,
     which only the DPAS kernels 2D-write."""

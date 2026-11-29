@@ -193,7 +193,7 @@ def make_cell(shape_name, n, k, m, quick=False):
     x = torch.randn((m, k), generator=torch.Generator().manual_seed(3000 + m), dtype=torch.float32).to(dev).bfloat16()
     xq = torch.randint(-127, 128, (m, k), generator=torch.Generator().manual_seed(3100 + m), dtype=torch.int8).to(dev)
     signs = signs_for_k(k, device=dev)
-    mode = "w4a16" if m in (1, 2, 3, 4) else "w4a8"
+    mode = "w4a16" if m <= 8 else "w4a8"
 
     # HF-INT4-G16 native bundles.
     qp, up = pack_hf(n, k)
@@ -287,7 +287,7 @@ def main():
                 flops = 2.0 * m * n * k
                 row = {
                     "shape": shape_name, "N": n, "K": k, "M": m, "backend": backend,
-                    "mode": "w4a16" if m in (1, 2, 3, 4) else "w4a8",
+                    "mode": "w4a16" if m <= 8 else "w4a8",
                     "cold_l2_buffers": NBUF, "launches_per_steady_repeat": args.launches,
                     "gbps": bytes_tot / sec / 1e9,
                     "tops": flops / sec / 1e12,

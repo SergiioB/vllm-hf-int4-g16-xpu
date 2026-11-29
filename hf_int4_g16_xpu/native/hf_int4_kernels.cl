@@ -732,10 +732,20 @@ kernel void NAME(                                                               
 
 DEFINE_HF_DECODE_FUSED(hf_decode_fused_m1, 1, 8, ushort8, intel_sub_group_block_read_us8, fwht128_sg16, 7)
 DEFINE_HF_DECODE_FUSED(hf_decode_fused_m2, 2, 8, ushort8, intel_sub_group_block_read_us8, fwht128_sg16, 7)
+DEFINE_HF_DECODE_FUSED(hf_decode_fused_m3, 3, 8, ushort8, intel_sub_group_block_read_us8, fwht128_sg16, 7)
 DEFINE_HF_DECODE_FUSED(hf_decode_fused_m4, 4, 8, ushort8, intel_sub_group_block_read_us8, fwht128_sg16, 7)
+DEFINE_HF_DECODE_FUSED(hf_decode_fused_m5, 5, 8, ushort8, intel_sub_group_block_read_us8, fwht128_sg16, 7)
+DEFINE_HF_DECODE_FUSED(hf_decode_fused_m6, 6, 8, ushort8, intel_sub_group_block_read_us8, fwht128_sg16, 7)
+DEFINE_HF_DECODE_FUSED(hf_decode_fused_m7, 7, 8, ushort8, intel_sub_group_block_read_us8, fwht128_sg16, 7)
+DEFINE_HF_DECODE_FUSED(hf_decode_fused_m8, 8, 8, ushort8, intel_sub_group_block_read_us8, fwht128_sg16, 7)
 DEFINE_HF_DECODE_FUSED(hf_decode_fused_had64_m1, 1, 4, ushort4, intel_sub_group_block_read_us4, fwht64_sg16, 6)
 DEFINE_HF_DECODE_FUSED(hf_decode_fused_had64_m2, 2, 4, ushort4, intel_sub_group_block_read_us4, fwht64_sg16, 6)
+DEFINE_HF_DECODE_FUSED(hf_decode_fused_had64_m3, 3, 4, ushort4, intel_sub_group_block_read_us4, fwht64_sg16, 6)
 DEFINE_HF_DECODE_FUSED(hf_decode_fused_had64_m4, 4, 4, ushort4, intel_sub_group_block_read_us4, fwht64_sg16, 6)
+DEFINE_HF_DECODE_FUSED(hf_decode_fused_had64_m5, 5, 4, ushort4, intel_sub_group_block_read_us4, fwht64_sg16, 6)
+DEFINE_HF_DECODE_FUSED(hf_decode_fused_had64_m6, 6, 4, ushort4, intel_sub_group_block_read_us4, fwht64_sg16, 6)
+DEFINE_HF_DECODE_FUSED(hf_decode_fused_had64_m7, 7, 4, ushort4, intel_sub_group_block_read_us4, fwht64_sg16, 6)
+DEFINE_HF_DECODE_FUSED(hf_decode_fused_had64_m8, 8, 4, ushort4, intel_sub_group_block_read_us4, fwht64_sg16, 6)
 
 // =========================================================================
 // 6B. GROUPED ROUTED-EXPERT (MoE) W4A16 PAIR KERNEL

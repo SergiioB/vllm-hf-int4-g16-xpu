@@ -11,6 +11,7 @@ from .format import had_block_for_k
 _EXT = None
 _BUILD_ERROR: Exception | None = None
 _KERNEL_BIN = str(Path(__file__).resolve().parent / "native" / "hf_int4_kernels_bmg.bin")
+_DECODE_KERNEL_BIN = str(Path(__file__).resolve().parent / "native" / "hf_int4_kernels_decode128_bmg.bin")
 _ADMITTED_DIGESTS: dict[tuple[int, str], str] = {}
 
 
@@ -76,6 +77,10 @@ def kernel_bin() -> str:
     # Path.resolve() costs tens of microseconds per call in the container and
     # was a measurable decode-host bottleneck.  The artifact location is fixed.
     return _KERNEL_BIN
+
+
+def decode_kernel_bin() -> str:
+    return _DECODE_KERNEL_BIN
 
 
 def native_source() -> str:
@@ -240,7 +245,8 @@ def w4a8_native(x, signs, q, u, d, bias_corr=None):
 def decode_native(x, signs, q, u, d, bias_corr=None):
     validate_native_operands(x, signs, q, u, d, bias_corr=_optional_bias(bias_corr))
     ext = build_extension()
-    return ext.decode_fused(x, signs, q, u, d, _optional_bias(bias_corr), _admitted_module(ext, x.device))
+    return ext.decode_fused(x, signs, q, u, d, _optional_bias(bias_corr),
+                            _admitted_module(ext, x.device, decode_kernel_bin()))
 
 
 def moe_supported(x: torch.Tensor, q_pack: torch.Tensor) -> bool:

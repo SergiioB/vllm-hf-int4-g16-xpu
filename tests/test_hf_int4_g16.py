@@ -150,7 +150,7 @@ def test_decode_and_prefill_match_unquantized_oracle(m):
     assert (diff / denom).max().item() < 0.02
 
 
-@pytest.mark.parametrize("m", [1, 2, 3, 4])
+@pytest.mark.parametrize("m", list(range(1, 9)))
 def test_native_fused_decode_matches_triton_fp32_path(m):
     n, k = 512, 256
     _, _, qp, up = logical_packing_case(n=n, k=k, seed=77)
@@ -305,7 +305,7 @@ def test_canonical_pack_words_and_sign_hashes():
         assert hashlib.sha256(signs.numpy().tobytes()).hexdigest() == digest
 
 
-@pytest.mark.parametrize("m", [1, 2, 3, 4, 8])
+@pytest.mark.parametrize("m", [1, 2, 3, 4, 5, 8, 16])
 @pytest.mark.parametrize("use_bias_corr", [False, True])
 def test_xpu_graph_changed_input_replay_native(m, use_bias_corr):
     n, k = 512, 256
@@ -315,7 +315,7 @@ def test_xpu_graph_changed_input_replay_native(m, use_bias_corr):
     signs = signs_for_k(k, device=DEV)
     static_x = torch.randn((m, k), generator=torch.Generator().manual_seed(5152)).to(DEV).bfloat16()
     bc = (torch.randn(n, generator=torch.Generator().manual_seed(5153)).float().to(DEV) * 0.01) if use_bias_corr else None
-    mode = "w4a16" if m in (1, 2, 3, 4) else "w4a8"
+    mode = "w4a16" if m <= 8 else "w4a8"
 
     # Warm up on a side stream, then capture one call.  The output allocation is
     # inside torch's graph pool, while every launch remains address-stable.
@@ -568,12 +568,19 @@ def test_k17536_w4a16_runs_while_w4a8_rejects(m, backend):
 
 
 def test_admit_module_hashes_once_and_launches_never_reread_binary(tmp_path, monkeypatch):
-    # Admit a private copy of the zebin, then delete it.  Any launch that still
-    # re-read (or re-hashed) the file would fail to open it.
-    blob = open(native_l0.kernel_bin(), "rb").read()
-    private = tmp_path / "admitted_kernels.bin"
-    private.write_bytes(blob)
-    monkeypatch.setattr(native_l0, "_KERNEL_BIN", str(private))
+    # Admit private copies of both zebins (256-GRF prefill, 128-GRF decode), then
+    # delete them.  Any launch that still re-read (or re-hashed) a file would fail
+    # to open it.
+    blobs = {}
+    for attr, path in (("_KERNEL_BIN", native_l0.kernel_bin()), ("_DECODE_KERNEL_BIN", native_l0.decode_kernel_bin())):
+        blob = open(path, "rb").read()
+        private = tmp_path / f"{attr}.bin"
+        private.write_bytes(blob)
+        monkeypatch.setattr(native_l0, attr, str(private))
+        blobs[attr] = (blob, private)
+    prefill_digest = "sha256:" + hashlib.sha256(blobs["_KERNEL_BIN"][0]).hexdigest()
+    decode_digest = "sha256:" + hashlib.sha256(blobs["_DECODE_KERNEL_BIN"][0]).hexdigest()
+    assert prefill_digest != decode_digest
     monkeypatch.setattr(native_l0, "_ADMITTED_DIGESTS", {})
     real = native_l0.build_extension()
     calls = []
@@ -598,19 +605,22 @@ def test_admit_module_hashes_once_and_launches_never_reread_binary(tmp_path, mon
     ops = (signs, qp.to(DEV), up.to(DEV), d)
 
     first = native_l0.decode_native(x, *ops)
+    first_prefill = native_l0.w4a8_native(x, *ops)
     sync()
-    digest = "sha256:" + hashlib.sha256(blob).hexdigest()
-    assert list(native_l0._ADMITTED_DIGESTS.values()) == [digest]
-    private.unlink()
+    assert sorted(native_l0._ADMITTED_DIGESTS.values()) == sorted([decode_digest, prefill_digest])
+    for _, private in blobs.values():
+        private.unlink()
 
     again = native_l0.decode_native(x, *ops)
     prefill = native_l0.w4a8_native(x, *ops)
     sync()
     assert torch.equal(first.view(torch.int16), again.view(torch.int16))
-    assert prefill.shape == (2, n)
-    assert [c[0] for c in calls].count("admit_module") == 1
-    launches = [c for c in calls if c[0] in ("decode_fused", "fwht_dpas_w4a8")]
-    assert len(launches) == 3 and all(c[1] == digest for c in launches)
+    assert torch.equal(first_prefill.view(torch.int16), prefill.view(torch.int16))
+    assert [c[0] for c in calls].count("admit_module") == 2
+    decode_launches = [c for c in calls if c[0] == "decode_fused"]
+    prefill_launches = [c for c in calls if c[0] == "fwht_dpas_w4a8"]
+    assert len(decode_launches) == 2 and all(c[1] == decode_digest for c in decode_launches)
+    assert len(prefill_launches) == 2 and all(c[1] == prefill_digest for c in prefill_launches)
 
     bogus = "sha256:" + "0" * 64
     with pytest.raises(RuntimeError, match="unadmitted native module digest"):
@@ -618,3 +628,21 @@ def test_admit_module_hashes_once_and_launches_never_reread_binary(tmp_path, mon
     with pytest.raises(RuntimeError, match="unadmitted native module digest"):
         real.fwht_dpas_w4a8(x, *ops, None, bogus)
 
+
+@pytest.mark.parametrize("k", [256, 640])
+def test_native_decode_rows_do_not_depend_on_m(k):
+    # The fused decode kernels for M = 2..8 must give every row the bits the M = 1 kernel gives it,
+    # so a drafted-and-verified token equals the serial token.  This replaces the old M = 3 split
+    # into an M = 2 and an M = 1 launch.
+    n = 64
+    _, _, qp, up = logical_packing_case(n=n, k=k, seed=k + 31)
+    d = torch.rand(n, generator=torch.Generator().manual_seed(k + 32)).float() * 0.001 + 0.0001
+    x = torch.randn((8, k), generator=torch.Generator().manual_seed(k + 33)).bfloat16().to(DEV)
+    args = (qp.to(DEV), up.to(DEV), d.to(DEV), signs_for_k(k, device=DEV))
+    single = [hf_int4_g16_linear(x[i:i + 1], *args, backend="native", mode="w4a16") for i in range(8)]
+    sync()
+    for m in range(2, 9):
+        got = hf_int4_g16_linear(x[:m], *args, backend="native", mode="w4a16")
+        sync()
+        for i in range(m):
+            assert torch.equal(got[i].view(torch.int16), single[i][0].view(torch.int16)), f"M={m} row {i}"

@@ -145,10 +145,20 @@ const std::vector<std::pair<const char*, uint32_t>>& required_kernel_abis() {
       {"hf_dpas_m128_n16", 12},
       {"hf_decode_fused_m1", 9},
       {"hf_decode_fused_m2", 9},
+      {"hf_decode_fused_m3", 9},
       {"hf_decode_fused_m4", 9},
+      {"hf_decode_fused_m5", 9},
+      {"hf_decode_fused_m6", 9},
+      {"hf_decode_fused_m7", 9},
+      {"hf_decode_fused_m8", 9},
       {"hf_decode_fused_had64_m1", 9},
       {"hf_decode_fused_had64_m2", 9},
+      {"hf_decode_fused_had64_m3", 9},
       {"hf_decode_fused_had64_m4", 9},
+      {"hf_decode_fused_had64_m5", 9},
+      {"hf_decode_fused_had64_m6", 9},
+      {"hf_decode_fused_had64_m7", 9},
+      {"hf_decode_fused_had64_m8", 9},
       {"hf_moe_pair_had128_bf16", 12},
       {"hf_moe_pair_had128_f32", 12},
       {"hf_moe_pair_had64_bf16", 12},
@@ -557,7 +567,7 @@ torch::Tensor decode_fused(torch::Tensor x, torch::Tensor signs, torch::Tensor q
   check_int32("K", x.size(1));
   check_int32("N", q.size(1));
   int M = (int)x.size(0), K = (int)x.size(1), N = (int)q.size(1);
-  TORCH_CHECK(M >= 1 && M <= 4, "native fused decode supports M in {1,2,3,4}");
+  TORCH_CHECK(M >= 1 && M <= 8, "native fused decode supports M in [1,8]");
   TORCH_CHECK(K == q.size(0) * 8, "x/q K mismatch");
   TORCH_CHECK(K % 64 == 0 && K <= 17408, "native decode requires K%64==0 and K<=17408");
   TORCH_CHECK(signs.numel() == K, "signs length ", signs.numel(), " != K ", K);
@@ -579,17 +589,6 @@ torch::Tensor decode_fused(torch::Tensor x, torch::Tensor signs, torch::Tensor q
   record_optional_stream(bias, device_index);
 
   const std::string stem = had_block_of(K) == 128 ? "hf_decode_fused_m" : "hf_decode_fused_had64_m";
-  if (M == 3) {
-    // Never launch the fixed four-row kernel on a three-row allocation.  Two
-    // ordered pieces keep both scratch/output bounds exact and are graph-recordable.
-    const auto& k2 = kernel_obj(st, que.get_context(), stem + "2", 9);
-    const auto& k1 = kernel_obj(st, que.get_context(), stem + "1", 9);
-    launch_decode_piece(k2, que, xp, sp, qp, up, dp, biasp, op, N, K);
-    launch_decode_piece(k1, que, xp + (size_t)2 * K * 2, sp, qp, up, dp, biasp,
-                        op + (size_t)2 * N * 2, N, K);
-    return out;
-  }
-
   const auto& k = kernel_obj(st, que.get_context(), stem + std::to_string(M), 9);
   launch_decode_piece(k, que, xp, sp, qp, up, dp, biasp, op, N, K);
   return out;

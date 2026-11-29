@@ -116,8 +116,8 @@ def test_quantizer_approximates_the_unrotated_weight(k):
 
 
 @pytest.mark.parametrize("k", HAD64_KS)
-# Native W4A16 is the fused decode kernel, which exists for M 1..4 only.
-@pytest.mark.parametrize("backend,m", [("native", m) for m in (1, 2, 3, 4)]
+# Native W4A16 is the fused decode kernel, which exists for M 1..8 only.
+@pytest.mark.parametrize("backend,m", [("native", m) for m in range(1, 9)]
                          + [("triton", m) for m in (1, 2, 3, 4, 8, 65)])
 def test_w4a16_matches_fp64_oracle(k, m, backend):
     n = 272  # native needs N%16==0

@@ -132,7 +132,7 @@ def _linear2d_impl(
     if m == 0:
         return torch.empty((0, n), device=x.device, dtype=x.dtype)
     if mode == "auto":
-        mode = "w4a16" if m in (1, 2, 3, 4) else "w4a8"
+        mode = "w4a16" if m <= 8 else "w4a8"
     if mode not in ("w4a16", "w4a8"):
         raise ValueError(f"unknown mode {mode}")
     if mode == "w4a8" and k > 17408:
@@ -150,7 +150,7 @@ def _linear2d_impl(
         )
 
     if use_native:
-        if mode == "w4a16" and m in (1, 2, 3, 4):
+        if mode == "w4a16" and m <= 8:
             return native_l0.decode_native(x, signs, q_pack, u_pack, d_row, bias_corr)
         # The native prefill chain is W4A8.  W4A16 forced mode for other M is
         # deliberately not approximated as W4A8.
@@ -199,7 +199,7 @@ def hf_int4_g16_linear2d(
 ) -> torch.Tensor:
     """Compute one quantized linear for rank-2 ``x``.
 
-    ``mode='auto'`` uses fused W4A16 decode for M in {1,2,3,4} and W4A8 for
+    ``mode='auto'`` uses fused W4A16 decode for M in [1,8] and W4A8 for
     larger batches.  ``mode='w4a16'`` or ``'w4a8'`` forces the math path.
     """
     if torch.compiler.is_compiling():
