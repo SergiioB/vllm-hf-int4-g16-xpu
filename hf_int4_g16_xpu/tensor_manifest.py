@@ -1,9 +1,17 @@
 """Per-tensor SHA-256 manifest of an exported HF-INT4-G16 checkpoint.
 
-``convert_hf_int4_g16.py`` writes ``tensor_sha256_manifest.json`` next to the shards.
-Each entry holds the tensor name, its shard file, dtype, shape and the SHA-256 of the
-raw tensor bytes (C order, little endian, no safetensors header).  Anyone who rebuilds
-the checkpoint can compare these digests with the published ones::
+``convert_hf_int4_g16.py`` writes ``tensor_sha256_manifest.json`` next to the shards, schema
+``hf_int4_g16_tensor_sha256/1``.  ``tensors`` is a list; each entry holds the tensor name, its
+shard file, the safetensors dtype name (``BF16``, ``F32``, ``I16``, ``I32``), shape, ``numel``,
+``payload_nbytes`` and the SHA-256 of the raw tensor bytes (C order, little endian, no safetensors
+header).  ``files`` maps the relative path of every other file in the checkpoint folder (config,
+quantization config, index, tokenizer, chat template) to its SHA-256 and size, so a changed
+``had_seed`` or tokenizer is detected too.  The manifest itself and the conversion report (which
+embeds a summary of the manifest) are the only files left out.
+
+``tools/eval-diff/verify_public_hf_checkpoint.py`` in the inference cookbook reads the same schema
+without torch and independently of shard boundaries.  Anyone who rebuilds the checkpoint can
+compare these digests with the published ones::
 
     python3 -m hf_int4_g16_xpu.tensor_manifest /path/to/checkpoint [--pack-unpack]
 
@@ -25,16 +33,85 @@ from .format import pack_native_words, unpack_hf_int4_reference, unpack_native_w
 MANIFEST_NAME = "tensor_sha256_manifest.json"
 SCHEMA = "hf_int4_g16_tensor_sha256/1"
 HASH_RULE = "sha256 of the raw tensor bytes, C order, little endian, without the safetensors header"
+# Not listed under ``files``: the manifest cannot contain its own digest, and the report embeds the manifest summary.
+FILES_EXCLUDED = (MANIFEST_NAME, "hf_int4_g16_conversion_report.json")
+REQUIRED_TENSOR_FIELDS = ("name", "dtype", "shape", "numel", "payload_nbytes", "sha256")
 # Both suffix sets name the same three roles: dense linears and routed experts.
 Q_SUFFIXES = (".q_pack", ".qweight")
 U_SUFFIXES = {".q_pack": ".u_pack", ".qweight": ".scales"}
 D_SUFFIXES = {".q_pack": ".d_row", ".qweight": ".scale_super"}
 
 
+def safetensors_dtype_name(dtype: torch.dtype) -> str:
+    return {
+        torch.bfloat16: "BF16",
+        torch.float16: "F16",
+        torch.float32: "F32",
+        torch.float64: "F64",
+        torch.int8: "I8",
+        torch.int16: "I16",
+        torch.int32: "I32",
+        torch.int64: "I64",
+        torch.uint8: "U8",
+    }.get(dtype, str(dtype).replace("torch.", "").upper())
+
+
+def tensor_row(name: str, shard: str, t: torch.Tensor) -> dict:
+    """The manifest row of one tensor: identity, layout and payload digest."""
+    return {
+        "name": name,
+        "shard": shard,
+        "dtype": safetensors_dtype_name(t.dtype),
+        "shape": [int(x) for x in t.shape],
+        "numel": int(t.numel()),
+        "payload_nbytes": int(t.numel() * t.element_size()),
+        "sha256": tensor_sha256(t),
+    }
+
+
+def _sha256_file(path: Path) -> tuple[str, int]:
+    h = hashlib.sha256()
+    size = 0
+    with path.open("rb") as f:
+        while chunk := f.read(8 * 1024 * 1024):
+            h.update(chunk)
+            size += len(chunk)
+    return h.hexdigest(), size
+
+
+def _unsafe_name(name: object) -> bool:
+    return (not isinstance(name, str) or not name or name.startswith("/") or "\\" in name
+            or any(part in ("", ".", "..") for part in name.split("/")))
+
+
+def nonweight_files(model_dir: Path) -> list[str]:
+    """Relative paths of every file in the checkpoint folder that is neither a shard nor excluded."""
+    found = []
+    for path in sorted(model_dir.rglob("*")):
+        rel = path.relative_to(model_dir).as_posix()
+        if path.is_symlink():
+            raise ValueError(f"{rel}: symbolic links are not allowed in a checkpoint folder")
+        if path.is_file() and path.suffix != ".safetensors" and rel not in FILES_EXCLUDED:
+            found.append(rel)
+    return found
+
+
 def tensor_sha256(t: torch.Tensor) -> str:
     """SHA-256 of the exact bytes of ``t``.  Works for bfloat16, which numpy has no dtype for."""
     flat = t.detach().cpu().contiguous().reshape(-1)
     return hashlib.sha256(flat.view(torch.uint8).numpy()).hexdigest()
+
+
+def packed_sha256(q_pack: torch.Tensor, u_pack: torch.Tensor, d_row: torch.Tensor) -> str:
+    """SHA-256 over the raw bytes of ``q_pack``, ``u_pack`` and ``d_row``, in that order.
+
+    ``gptq_family`` stores it as ``<prefix>.packed_sha256`` and ``PackedSource.take`` recomputes it,
+    so an edited layer file cannot pair with untouched metadata.
+    """
+    h = hashlib.sha256()
+    for t in (q_pack, u_pack, d_row):
+        h.update(t.detach().cpu().contiguous().reshape(-1).view(torch.uint8).numpy())
+    return h.hexdigest()
 
 
 def verify_pack_unpack(q_pack: torch.Tensor, u_pack: torch.Tensor, chunk_cols: int = 1024) -> None:
@@ -61,9 +138,10 @@ def verify_pack_unpack(q_pack: torch.Tensor, u_pack: torch.Tensor, chunk_cols: i
 
 
 def build_manifest(model_dir: Path, weight_map: dict[str, str], format_version: str) -> dict:
-    """Hash every tensor in the written shards and run the pack/unpack and ``d_row`` checks.
+    """Hash every tensor in the written shards and every other file, and run the pack/unpack and ``d_row`` checks.
 
-    Reads the files on disk, so the digests describe what a user downloads.  Raises
+    Reads the files on disk, so the digests describe what a user downloads; write the index and the config
+    files first.  Raises
     ``ValueError`` on a non-finite or non-positive ``d_row``, a non-finite ``bias_corr`` or a
     pack/unpack mismatch.
     """
@@ -90,13 +168,7 @@ def build_manifest(model_dir: Path, weight_map: dict[str, str], format_version: 
             if t.dtype != torch.float32 or not torch.isfinite(t).all():
                 raise ValueError(f"bias_corr tensor {name} is not finite fp32")
             bc_checked += 1
-        entries.append({
-            "name": name,
-            "shard": shard,
-            "dtype": str(t.dtype).replace("torch.", ""),
-            "shape": [int(x) for x in t.shape],
-            "sha256": tensor_sha256(t),
-        })
+        entries.append(tensor_row(name, shard, t))
         suffix = next((s for s in Q_SUFFIXES if name.endswith(s)), None)
         if suffix is not None:
             base = name[: -len(suffix)]
@@ -106,6 +178,10 @@ def build_manifest(model_dir: Path, weight_map: dict[str, str], format_version: 
             verify_pack_unpack(t, handle(weight_map[u_name]).get_tensor(u_name))
             pairs += 1
         del t
+    files = {}
+    for rel in nonweight_files(model_dir):
+        digest, size = _sha256_file(model_dir / rel)
+        files[rel] = {"sha256": digest, "size_bytes": size}
     return {
         "schema": SCHEMA,
         "hash": HASH_RULE,
@@ -119,6 +195,7 @@ def build_manifest(model_dir: Path, weight_map: dict[str, str], format_version: 
             "bias_corr_tensors_finite": bc_checked,
         },
         "tensors": entries,
+        "files": files,
     }
 
 
@@ -132,16 +209,29 @@ def verify_manifest(model_dir: str | Path, pack_unpack: bool = False) -> dict:
     """Recompute every digest and compare.  Raises ``ValueError`` listing what differs.
 
     The manifest and ``model.safetensors.index.json`` must name exactly the same tensors in
-    the same shards.  ``pack_unpack=True`` also repeats the pack/unpack check.
+    the same shards, and the manifest must list exactly the non-weight files present (the manifest
+    and the conversion report excepted).  A manifest without a ``files`` section is refused.
+    ``pack_unpack=True`` also repeats the pack/unpack check.
     """
     root = Path(model_dir)
     manifest = json.loads((root / MANIFEST_NAME).read_text())
     if manifest.get("schema") != SCHEMA:
         raise ValueError(f"unknown manifest schema {manifest.get('schema')!r}")
     weight_map = json.loads((root / "model.safetensors.index.json").read_text())["weight_map"]
-    listed = {e["name"]: e for e in manifest["tensors"]}
     problems = []
-    if len(listed) != len(manifest["tensors"]) or manifest["tensor_count"] != len(listed):
+    rows = manifest.get("tensors")
+    if not isinstance(rows, list):
+        raise ValueError("manifest tensors field is not the schema-required list")
+    listed = {}
+    for i, e in enumerate(rows):
+        missing = [f for f in REQUIRED_TENSOR_FIELDS if not isinstance(e, dict) or f not in e]
+        if missing:
+            problems.append(f"tensor row {i} lacks fields {missing}")
+        elif e["name"] in listed:
+            problems.append(f"{e['name']}: listed twice")
+        else:
+            listed[e["name"]] = e
+    if manifest.get("tensor_count") != len(listed):
         problems.append("duplicate or miscounted manifest entries")
     for name in sorted(set(weight_map) ^ set(listed)):
         problems.append(f"{name}: in {'index' if name in weight_map else 'manifest'} only")
@@ -150,18 +240,36 @@ def verify_manifest(model_dir: str | Path, pack_unpack: bool = False) -> dict:
         shard = weight_map.get(name)
         if shard is None:
             continue
-        if shard != e["shard"]:
+        if e.get("shard", shard) != shard:
             problems.append(f"{name}: index says shard {shard}, manifest says {e['shard']}")
         if shard not in handles:
             if len(handles) >= 2:
                 handles.clear()
             handles[shard] = safe_open(str(root / shard), framework="pt", device="cpu")
-        t = handles[shard].get_tensor(name)
-        got = {"dtype": str(t.dtype).replace("torch.", ""), "shape": [int(x) for x in t.shape],
-               "sha256": tensor_sha256(t)}
-        for field, value in got.items():
-            if value != e[field]:
-                problems.append(f"{name}: {field} {value} != manifest {e[field]}")
+        got = tensor_row(name, shard, handles[shard].get_tensor(name))
+        for field in ("dtype", "shape", "numel", "payload_nbytes", "sha256"):
+            if got[field] != e[field]:
+                problems.append(f"{name}: {field} {got[field]} != manifest {e[field]}")
+    files = manifest.get("files")
+    if not isinstance(files, dict) or not files:
+        problems.append("manifest has no non-empty files section: config, tokenizer and template bytes are not covered")
+    else:
+        present = set(nonweight_files(root))
+        for rel in sorted(present - set(files)):
+            problems.append(f"{rel}: file present but not in the manifest")
+        for rel, want in sorted(files.items()):
+            if _unsafe_name(rel):
+                problems.append(f"unsafe file name in manifest: {rel!r}")
+            elif not isinstance(want, dict) or not isinstance(want.get("sha256"), str):
+                problems.append(f"{rel}: files entry lacks sha256")
+            elif not (root / rel).is_file():
+                problems.append(f"{rel}: listed file is missing")
+            else:
+                digest, size = _sha256_file(root / rel)
+                if digest != want["sha256"]:
+                    problems.append(f"{rel}: sha256 {digest} != manifest {want['sha256']}")
+                elif want.get("size_bytes") not in (None, size):
+                    problems.append(f"{rel}: size_bytes {size} != manifest {want['size_bytes']}")
     if pack_unpack:
         for name in sorted(weight_map):
             suffix = next((s for s in Q_SUFFIXES if name.endswith(s)), None)

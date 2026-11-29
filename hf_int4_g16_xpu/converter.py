@@ -49,7 +49,7 @@ from .format import (
     signs_for_k,
     unpack_hf_int4_reference,
 )
-from .tensor_manifest import write_manifest, tensor_sha256
+from .tensor_manifest import packed_sha256, safetensors_dtype_name, tensor_sha256, write_manifest
 
 # Routers stay in the source dtype: "router" (Gemma4, Granite router.layer),
 # ".gate." (Qwen/OLMoE/Granite routers) and "shared_expert_gate".
@@ -67,20 +67,6 @@ def norm_key(k: str) -> str:
     if m:
         return m.group(1)
     return parts[-1]
-
-
-def safetensors_dtype_name(dtype: torch.dtype) -> str:
-    return {
-        torch.bfloat16: "BF16",
-        torch.float16: "F16",
-        torch.float32: "F32",
-        torch.float64: "F64",
-        torch.int8: "I8",
-        torch.int16: "I16",
-        torch.int32: "I32",
-        torch.int64: "I64",
-        torch.uint8: "U8",
-    }.get(dtype, str(dtype).replace("torch.", "").upper())
 
 
 class ShardWriter:
@@ -188,18 +174,29 @@ class PackedSource:
     """Precomputed packed tensors (for example closed-loop GPTQ) in place of RTN.
 
     Each ``*.safetensors`` file under ``root`` holds ``<prefix>.q_pack/.u_pack/.d_row`` and,
-    in its string metadata, ``<prefix>.src_sha256``: the sha256 of the exact source weight
-    bytes the tensors were solved from.  ``take`` refuses a weight whose bytes differ, a
-    shape that does not match, and a prefix it does not hold; ``require_all_taken`` refuses
-    leftovers.  So the export can only pair each source linear with its own solution.
+    in its string metadata, ``format_version``, ``had_seed`` and per prefix ``src_sha256``
+    (the sha256 of the exact source weight bytes the tensors were solved from),
+    ``packed_sha256`` (the sha256 of the three packed tensors) and ``had_block``.  ``take``
+    refuses a weight whose bytes differ, packed bytes that differ from their digest, a
+    Hadamard block that differs from the weight's, a shape that does not match, and a prefix
+    it does not hold; ``require_all_taken`` refuses leftovers.  Symbolic links and files that
+    resolve outside ``root`` are refused.  So the export can only pair each source linear
+    with its own, unedited solution.
     """
 
     def __init__(self, root: Path, seed: int):
         self.files: dict[str, Path] = {}
         self.src_sha: dict[str, str] = {}
+        self.packed_sha: dict[str, str] = {}
+        self.had_block: dict[str, str] = {}
         self.taken: set[str] = set()
         quantizers: set[str] = set()
+        real_root = root.resolve()
         for path in sorted(root.glob("*.safetensors")):
+            if path.is_symlink():
+                raise ValueError(f"{path.name}: symbolic links are not accepted in a packed source")
+            if not path.resolve().is_relative_to(real_root):
+                raise ValueError(f"{path.name}: resolves outside the packed source folder {real_root}")
             with safe_open(str(path), framework="pt", device="cpu") as f:
                 meta = f.metadata() or {}
                 keys = set(f.keys())
@@ -207,6 +204,9 @@ class PackedSource:
                     quantizers.add(meta["quantizer"])
                 if meta.get("had_seed") != str(seed):
                     raise ValueError(f"{path.name}: had_seed {meta.get('had_seed')!r} != converter seed {seed}")
+                if meta.get("format_version") != FORMAT_VERSION:
+                    raise ValueError(
+                        f"{path.name}: format_version {meta.get('format_version')!r} != {FORMAT_VERSION!r}")
                 for key in sorted(keys):
                     if not key.endswith(".q_pack"):
                         continue
@@ -216,11 +216,13 @@ class PackedSource:
                     missing = [r for r in ("u_pack", "d_row") if f"{prefix}.{r}" not in keys]
                     if missing:
                         raise ValueError(f"{path.name}: {prefix} has q_pack but no {missing}")
-                    want = meta.get(prefix + ".src_sha256")
-                    if not want:
-                        raise ValueError(f"{path.name}: no src_sha256 metadata for {prefix}")
+                    for field, table in (("src_sha256", self.src_sha), ("packed_sha256", self.packed_sha),
+                                         ("had_block", self.had_block)):
+                        value = meta.get(f"{prefix}.{field}")
+                        if not value:
+                            raise ValueError(f"{path.name}: no {field} metadata for {prefix}")
+                        table[prefix] = value
                     self.files[prefix] = path
-                    self.src_sha[prefix] = want
         if not self.files:
             raise ValueError(f"no packed tensors found under {root}")
         if len(quantizers) > 1:
@@ -243,6 +245,12 @@ class PackedSource:
             if tuple(packed[role].shape) != shape or packed[role].dtype != dtype:
                 raise ValueError(f"{prefix}.{role}: {tuple(packed[role].shape)}/{packed[role].dtype} "
                                  f"!= {shape}/{dtype}")
+        block = str(had_block_for_k(k))
+        if self.had_block[prefix] != block:
+            raise ValueError(f"{prefix}: packed had_block {self.had_block[prefix]!r} != the weight's Had{block}")
+        got_packed = packed_sha256(packed["q_pack"], packed["u_pack"], packed["d_row"])
+        if got_packed != self.packed_sha[prefix]:
+            raise ValueError(f"{prefix}: packed tensors sha256 {got_packed} != recorded {self.packed_sha[prefix]}")
         self.taken.add(prefix)
         return packed
 
@@ -665,15 +673,15 @@ def convert(
                     )
                 verified += 1
 
-    # Hash every tensor as written, check d_row/bias_corr values and the pack/unpack round trip.
-    tensor_manifest = write_manifest(dst, weight_map_out, qconfig["format_version"])
-
-    # Publish the index only after verification.  The report is part of the
-    # staged artifact; os.replace then atomically exposes one complete generation.
+    # The index is staged before the manifest hashes it; nothing is visible at the final path until the
+    # os.replace below.  Hash every tensor and every non-weight file as written, check d_row/bias_corr values
+    # and the pack/unpack round trip.  The report is part of the staged artifact; os.replace then atomically
+    # exposes one complete generation.
     (dst / "model.safetensors.index.json").write_text(json.dumps({
         "metadata": {"total_size": total_bytes},
         "weight_map": weight_map_out,
     }, indent=2) + "\n")
+    tensor_manifest = write_manifest(dst, weight_map_out, qconfig["format_version"])
 
     report = {
         "input": str(src), "output": str(final_dst), "device": device,

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import struct
 
 import pytest
@@ -41,10 +42,50 @@ def test_manifest_lists_every_tensor_with_a_digest_that_matches_the_file_bytes(e
     assert len({e["shard"] for e in manifest["tensors"]}) > 1
     for e in manifest["tensors"]:
         assert e["shard"] == index[e["name"]]
-        assert set(e) == {"name", "shard", "dtype", "shape", "sha256"}
+        assert set(e) == {"name", "shard", "dtype", "shape", "numel", "payload_nbytes", "sha256"}
         assert raw_tensor_sha256(out / e["shard"], e["name"])[0] == e["sha256"], e["name"]
     dtypes = {e["name"].rsplit(".", 1)[-1]: e["dtype"] for e in manifest["tensors"]}
-    assert dtypes["q_pack"] == "int32" and dtypes["u_pack"] == "int16" and dtypes["d_row"] == "float32"
+    assert dtypes["q_pack"] == "I32" and dtypes["u_pack"] == "I16" and dtypes["d_row"] == "F32"
+    for e in manifest["tensors"]:  # the safetensors header is the second witness for the layout fields
+        with open(out / e["shard"], "rb") as f:
+            (n,) = struct.unpack("<Q", f.read(8))
+            meta = json.loads(f.read(n))[e["name"]]
+        begin, end = meta["data_offsets"]
+        assert (meta["dtype"], meta["shape"], end - begin) == (e["dtype"], e["shape"], e["payload_nbytes"])
+        assert e["numel"] == math.prod(e["shape"])
+
+
+def test_manifest_covers_every_non_weight_file_with_the_unified_schema(exported):
+    out, _ = exported
+    manifest = json.loads((out / tm.MANIFEST_NAME).read_text())
+    assert manifest["schema"] == "hf_int4_g16_tensor_sha256/1" and isinstance(manifest["tensors"], list)
+    on_disk = {p.name for p in out.iterdir() if p.suffix != ".safetensors"}
+    assert set(manifest["files"]) == on_disk - set(tm.FILES_EXCLUDED)
+    assert {"config.json", "quantization_config.json", "model.safetensors.index.json"} <= set(manifest["files"])
+    for name, entry in manifest["files"].items():
+        data = (out / name).read_bytes()
+        assert entry == {"sha256": hashlib.sha256(data).hexdigest(), "size_bytes": len(data)}
+
+
+def test_a_changed_config_or_tokenizer_an_added_file_and_a_missing_files_section_are_detected(exported):
+    out, _ = exported
+    for name in ("config.json", "quantization_config.json"):
+        path = out / name
+        good = path.read_bytes()
+        path.write_bytes(good.replace(b"101", b"102", 1) if b"101" in good else good + b" ")
+        with pytest.raises(ValueError, match=name.replace(".", r"\.") + ": sha256"):
+            tm.verify_manifest(out)
+        path.write_bytes(good)
+    (out / "tokenizer_config.json").write_text("{}")
+    with pytest.raises(ValueError, match="tokenizer_config.json: file present but not in the manifest"):
+        tm.verify_manifest(out)
+    (out / "tokenizer_config.json").unlink()
+    path = out / tm.MANIFEST_NAME
+    good = json.loads(path.read_text())
+    del good["files"]
+    path.write_text(json.dumps(good))
+    with pytest.raises(ValueError, match="no non-empty files section"):
+        tm.verify_manifest(out)
 
 
 def test_manifest_records_the_checks_the_exporter_ran(exported):

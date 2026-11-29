@@ -7,6 +7,9 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import subprocess
+import sys
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -76,10 +79,15 @@ def test_llama_quantize_then_export_with_packed_from(tmp_path):
         with safe_open(str(f), "pt") as h:
             meta = h.metadata()
             assert meta["had_seed"] == "101" and meta["quantizer"] == "full_h_uncentered_gptq_v1"
+            assert meta["format_version"] == "hf_int4_g16/1"
             assert sum(k.endswith(".src_sha256") for k in meta) == len(PROJECTIONS)
+            assert sum(k.endswith(".packed_sha256") for k in meta) == len(PROJECTIONS)
+            assert {v for k, v in meta.items() if k.endswith(".had_block")} == {"128"}
             for prefix_key in (k for k in h.keys() if k.endswith(".q_pack")):
                 prefix = prefix_key[: -len(".q_pack")]
                 assert meta[prefix + ".src_sha256"] == tensor_manifest.tensor_sha256(tensors[prefix + ".weight"])
+                assert meta[prefix + ".packed_sha256"] == tensor_manifest.packed_sha256(
+                    *(h.get_tensor(f"{prefix}.{role}") for role in ("q_pack", "u_pack", "d_row")))
 
     out = tmp_path / "export"
     report = convert(src, out, device="cpu", packed_from=layers)
@@ -127,8 +135,42 @@ def test_quantize_refuses_a_corpus_whose_digest_does_not_match(tmp_path):
     data = torch.load(corpus, weights_only=True)
     data["cal_rows"][0][0] = (data["cal_rows"][0][0] + 1) % 96
     torch.save(data, corpus)
-    with pytest.raises(AssertionError):
+    with pytest.raises(ValueError, match="cal rows do not match meta cal_sha256"):
         quantize(src, tmp_path / "stage", corpus)
+
+
+def test_the_corpus_checks_survive_python_dash_O(tmp_path):
+    """``python -O`` strips ``assert``; the tampered-corpus and 6-gram-overlap refusals must still fire."""
+    src, _ = make_llama(tmp_path / "bf16")
+    tampered = random_corpus(tmp_path / "tampered.pt", 96)
+    data = torch.load(tampered, weights_only=True)
+    data["cal_rows"][0][0] = (data["cal_rows"][0][0] + 1) % 96
+    torch.save(data, tampered)
+    overlap = random_corpus(tmp_path / "overlap.pt", 96)
+    data = torch.load(overlap, weights_only=True)
+    data["meta"]["overlap_wt2_eval_6gram"] = 3
+    torch.save(data, overlap)
+    for name, why in (("tampered", "do not match meta cal_sha256"), ("overlap", "6-gram overlap")):
+        run = subprocess.run(
+            [sys.executable, "-O", "-c",
+             "import sys; from hf_int4_g16_xpu import gptq_family\n"
+             "if __debug__:\n    sys.exit(7)\n"
+             "gptq_family.main(sys.argv[1:])",
+             "--bf16-dir", str(src), "--stage-dir", str(tmp_path / f"stage-{name}"),
+             "--corpus", str(tmp_path / f"{name}.pt"), "--device", "cpu"],
+            capture_output=True, text=True, timeout=300, cwd=Path(gptq_family.__file__).resolve().parents[1])
+        assert run.returncode == 1, (name, run.returncode, run.stderr[-400:])
+        assert "ValueError" in run.stderr and why in run.stderr, run.stderr[-400:]
+        assert not (tmp_path / f"stage-{name}" / "v2_gptq_kl.json").exists()
+
+
+def test_the_package_has_no_assert_statements():
+    """Every check in the package must be an explicit raise: ``assert`` vanishes under ``python -O``."""
+    import ast
+    root = Path(gptq_family.__file__).parent
+    found = [f"{p.name}:{n.lineno}" for p in sorted(root.glob("*.py"))
+             for n in ast.walk(ast.parse(p.read_text())) if isinstance(n, ast.Assert)]
+    assert found == []
 
 
 def test_qwen35_gdn_hybrid_quantizes_all_three_layer_kinds(tmp_path):

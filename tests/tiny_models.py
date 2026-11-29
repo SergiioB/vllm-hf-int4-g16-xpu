@@ -7,8 +7,8 @@ from pathlib import Path
 import torch
 from safetensors.torch import save_file
 
-from hf_int4_g16_xpu.format import HAD_SEED, quantize_pack_hf_int4
-from hf_int4_g16_xpu.tensor_manifest import tensor_sha256
+from hf_int4_g16_xpu.format import FORMAT_VERSION, HAD_SEED, had_block_for_k, quantize_pack_hf_int4
+from hf_int4_g16_xpu.tensor_manifest import packed_sha256, tensor_sha256
 
 H, I, NH, NKV, HD = 256, 512, 2, 1, 128
 PROJECTIONS = {"self_attn.q_proj": (NH * HD, H), "self_attn.k_proj": (NKV * HD, H),
@@ -80,12 +80,14 @@ def write_rtn_as_packed(packed_dir: Path, tensors: dict[str, torch.Tensor], laye
     """Layer files holding the RTN solution of every projection, in the format ``--packed-from`` reads."""
     packed_dir.mkdir(parents=True)
     for layer in (range(layers) if isinstance(layers, int) else layers):
-        out, meta = {}, {"quantizer": quantizer, "had_seed": str(HAD_SEED)}
+        out, meta = {}, {"quantizer": quantizer, "had_seed": str(HAD_SEED), "format_version": FORMAT_VERSION}
         for name in PROJECTIONS:
             prefix = f"model.layers.{layer}.{name}"
             packed = quantize_pack_hf_int4(tensors[prefix + ".weight"], seed=HAD_SEED, device="cpu")
             for role in ("q_pack", "u_pack", "d_row"):
                 out[f"{prefix}.{role}"] = packed[role].contiguous()
             meta[prefix + ".src_sha256"] = tensor_sha256(tensors[prefix + ".weight"])
+            meta[prefix + ".packed_sha256"] = packed_sha256(out[prefix + ".q_pack"], out[prefix + ".u_pack"], out[prefix + ".d_row"])
+            meta[prefix + ".had_block"] = str(had_block_for_k(tensors[prefix + ".weight"].shape[1]))
         save_file(out, str(packed_dir / f"layer_{layer:02d}.safetensors"), metadata=meta)
     return packed_dir

@@ -5,7 +5,7 @@ inside one model family.
   eval: 4 x 512 tokens of WikiText-2 test, 4 x 512 tokens of difflib.py + inspect.py + argparse.py
   cal:  256 x 512 WikiText-2 train prose rows (strided) interleaved with 256 x 512 Python-stdlib code
         rows (files in seed-101 shuffled order, at most 2 chunks per file)
-  every calibration row has zero 6-gram overlap with both eval sets (asserted)
+  every calibration row has zero 6-gram overlap with both eval sets (checked; a ValueError, never an assert)
 
 The code rows come from the interpreter's own standard library, so build the corpus with the same
 Python version every time (the pinned image has Python 3.12.3).  ``meta`` records the version and
@@ -71,7 +71,8 @@ def build(tok_dir: str, out_path: str, wt2_dir: str):
     code_txt = "\n\n".join((stdlib / f).read_text(errors="ignore") for f in CODE_EVAL)
     code_all = tok.encode(code_txt, add_special_tokens=False)
     code_eval = [code_all[i * SEQ_LEN : (i + 1) * SEQ_LEN] for i in range(4)]
-    assert all(len(r) == SEQ_LEN for r in wt_eval + code_eval)
+    if any(len(r) != SEQ_LEN for r in wt_eval + code_eval):
+        raise ValueError(f"an eval source is shorter than 4 x {SEQ_LEN} tokens")
     eval_grams = ngrams(wt_eval + code_eval)
 
     # Prose: strided over the whole WT2 train split (Exp 19 Pilot 1 recipe).
@@ -88,7 +89,8 @@ def build(tok_dir: str, out_path: str, wt2_dir: str):
         row = wt_train[j * SEQ_LEN : (j + 1) * SEQ_LEN]
         if not overlaps(row, eval_grams):
             prose.append(row)
-    assert len(prose) == N_PER_DOMAIN, len(prose)
+    if len(prose) != N_PER_DOMAIN:
+        raise ValueError(f"found {len(prose)} prose rows without eval overlap, need {N_PER_DOMAIN}")
 
     # Code: whole stdlib, seed-101 shuffled file order, <= 2 disjoint chunks per file (Pilot B recipe).
     files = [p for p in sorted(stdlib.rglob("*.py"))
@@ -112,10 +114,12 @@ def build(tok_dir: str, out_path: str, wt2_dir: str):
                 added += 1
         if added:
             files_used.append(str(files[i].relative_to(stdlib)))
-    assert len(code) == N_PER_DOMAIN, len(code)
+    if len(code) != N_PER_DOMAIN:
+        raise ValueError(f"found {len(code)} stdlib code rows, need {N_PER_DOMAIN}")
 
     cal = [r for pair in zip(prose, code) for r in pair]  # even = prose, odd = code
-    assert not any(overlaps(r, eval_grams) for r in cal)
+    if any(overlaps(r, eval_grams) for r in cal):
+        raise ValueError("a calibration row shares a 6-gram with an eval set")
     meta = {
         "tokenizer_dir": Path(tok_dir).name,
         "tokenizer_class": type(tok).__name__,

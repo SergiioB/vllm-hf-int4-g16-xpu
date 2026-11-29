@@ -2,14 +2,20 @@
 
 Sequential closed-loop full-Hessian uncentered GPTQ into ``hf_int4_g16/1``: 4-bit symmetric g16
 codes, a 4-bit per-group scale code, an fp32 ``d_row`` taken from RTN, sign flips and Had128.
-FP64 Hessians are accumulated on the rotated inputs, damping depends on the projection group,
-the block size is 128.  Supported decoder families: Qwen3.5 text (GDN hybrid) and Llama.
+Hessians come from the rotated inputs: each ``addmm_`` accumulates in FP32 on the device, and every
+8 micro-batches (8 x 8 x 511 = 32,704 tokens) plus once at the end the partial sum is added into an FP64
+host Hessian.  Damping depends on the projection group, the block size is 128.  The loop is sequential
+across layers (each layer is calibrated on the outputs of the already quantized layers before it); within
+one layer every group sees the inputs of the BF16 layer.  Supported decoder families: Qwen3.5 text (GDN
+hybrid) and Llama.
 
 What it writes under ``--stage-dir``:
   v2_gptq_layers/layer_NNN.safetensors  packed q_pack/u_pack/d_row per layer; the safetensors metadata
-                                        carries {quantizer, had_seed, <prefix>.src_sha256} so that
+                                        carries {quantizer, had_seed, format_version, and per prefix
+                                        src_sha256, packed_sha256, had_block} so that
                                         ``convert_hf_int4_g16.py --packed-from`` can pair each source
-                                        weight with its own solution (and refuse a changed weight)
+                                        weight with its own solution (and refuse a changed weight, an
+                                        edited packed tensor or a different Hadamard block)
   v2_gptq_kl.json                       KL, PPL and top-1 agreement against BF16 for four arms
                                         (BF16_reference, RTN_W4A16, V2_GPTQ_W4A16, V2_GPTQ_W4A8)
   v2_gptq_kl_pertoken.npz               per-token KL for every arm
@@ -41,15 +47,17 @@ from safetensors.torch import save_file as save_safetensors
 
 from .converter import load_index
 from .format import (
+    FORMAT_VERSION,
     HAD_SEED,
     _q_u_from_logical,
+    had_block_for_k,
     make_had128,
     pack_native_words,
     quantize_pack_hf_int4,
     rotate_had_noperm,
     signs_for_k,
 )
-from .tensor_manifest import tensor_sha256
+from .tensor_manifest import packed_sha256, tensor_sha256
 
 QUANTIZER = "full_h_uncentered_gptq_v1"
 
@@ -107,7 +115,8 @@ def blk32_paired_ci_windowed(arr_a, arr_b, n_boot=10000, seed=20261125):
     for bi, ln in enumerate(lens):
         block_sums[:, bi] = diff[:, pos : pos + ln].sum(axis=1)
         pos += ln
-    assert pos == 511
+    if pos != 511:
+        raise ValueError(f"bootstrap blocks cover {pos} positions, expected 511")
     rng = np.random.default_rng(seed)
     idx = rng.integers(0, 16, size=(n_boot, 4, 16))
     flat = block_sums.reshape(-1)[np.arange(4)[None, :, None] * 16 + idx]
@@ -150,7 +159,8 @@ class ShardReader:
 def unpack_hf_int4_fast(q_pack: torch.Tensor, u_pack: torch.Tensor, row_chunk: int = 1024) -> torch.Tensor:
     k8, n = q_pack.shape
     k = k8 * 8
-    assert u_pack.shape == (k // 64, n)
+    if tuple(u_pack.shape) != (k // 64, n):
+        raise ValueError(f"u_pack shape {tuple(u_pack.shape)} != {(k // 64, n)} for q_pack {tuple(q_pack.shape)}")
     out = torch.empty((n, k), device=q_pack.device, dtype=torch.int8)
     for n0 in range(0, n, row_chunk):
         n1 = min(n0 + row_chunk, n)
@@ -317,10 +327,11 @@ def main(argv=None):
     code_eval_rows = corpus["code_eval_rows"]
     cal_rows = corpus["cal_rows"]
     meta = corpus["meta"]
-    assert sha256_ids(wt_eval_rows) == meta["wt_eval_sha256"]
-    assert sha256_ids(code_eval_rows) == meta["code_eval_sha256"]
-    assert sha256_ids(cal_rows) == meta["cal_sha256"]
-    assert meta["overlap_wt2_eval_6gram"] == 0 and meta["overlap_code_eval_6gram"] == 0
+    for name, rows in (("wt_eval", wt_eval_rows), ("code_eval", code_eval_rows), ("cal", cal_rows)):
+        if sha256_ids(rows) != meta[f"{name}_sha256"]:
+            raise ValueError(f"corpus {name} rows do not match meta {name}_sha256: tampered or mixed corpus file")
+    if meta["overlap_wt2_eval_6gram"] != 0 or meta["overlap_code_eval_6gram"] != 0:
+        raise ValueError("corpus meta reports 6-gram overlap between calibration and evaluation text")
 
     BF = ShardReader(BF16_DIR, max_open=2)
     cfg_raw = json.load(open(os.path.join(BF16_DIR, "config.json")))
@@ -374,10 +385,13 @@ def main(argv=None):
         return sign_cache[k]
 
     n_cal = len(cal_rows)
+    if n_cal % MB_SEQS:
+        raise ValueError(f"{n_cal} calibration rows is not a multiple of {MB_SEQS}; a tail would be dropped")
     if RESUME_PT.is_file():
         print(f"[RESUME] Loading checkpoint {RESUME_PT}", flush=True)
         ck = torch.load(RESUME_PT, map_location="cpu", weights_only=True)
-        assert ck["cal_sha256"] == meta["cal_sha256"], "resume file belongs to another corpus"
+        if ck["cal_sha256"] != meta["cal_sha256"]:
+            raise ValueError("resume file belongs to another corpus")
         start_layer = int(ck["next_layer"])
         h_cal_cpu = ck["h_cal_cpu"]
         bf16_states = {d: ck["bf16_states"][d].to(DEV) for d in ("wt2", "code")}
@@ -434,7 +448,8 @@ def main(argv=None):
         group_to_projs = {}
         group_rep = {}
         for n, m in linears:
-            assert m.in_features % 128 == 0, f"{prefix}{n}: K={m.in_features} is not Had128 (format /1 only here)"
+            if m.in_features % 128:
+                raise ValueError(f"{prefix}{n}: K={m.in_features} is not Had128 (format /1 only here)")
             g = group_for_proj(n)
             group_to_projs.setdefault(g, []).append(n)
             group_rep.setdefault(g, n)
@@ -501,7 +516,8 @@ def main(argv=None):
                     wi8 = unpack_hf_int4_fast(q_pack.to(DEV), u_pack.to(DEV))
                     Q_rt = wi8.float() * d_rtn[:, None]
                     rt_diff = float((Q_rot - Q_rt).abs().max().item())
-                    assert rt_diff == 0.0, f"L{lidx}.{pname} pack roundtrip diff {rt_diff}"
+                    if rt_diff != 0.0:
+                        raise ValueError(f"L{lidx}.{pname} pack roundtrip diff {rt_diff}")
                     layer_w_sqnr[pname] = round(10.0 * math.log10(
                         float(w_rot.pow(2).sum().item()) / max(float((w_rot - Q_rt).pow(2).sum().item()), 1e-30)), 3)
 
@@ -513,6 +529,10 @@ def main(argv=None):
                     layer_save_tensors[full_k + ".u_pack"] = u_pack.cpu().contiguous()
                     layer_save_tensors[full_k + ".d_row"] = d_rtn.detach().cpu().float().contiguous()
                     layer_meta[full_k + ".src_sha256"] = src_sha[pname]
+                    layer_meta[full_k + ".packed_sha256"] = packed_sha256(
+                        layer_save_tensors[full_k + ".q_pack"], layer_save_tensors[full_k + ".u_pack"],
+                        layer_save_tensors[full_k + ".d_row"])
+                    layer_meta[full_k + ".had_block"] = str(had_block_for_k(k))
                     quantized_count += 1
                     del w_rot, Q_rot, Q_rt, q_plus8, u_minus1, wi8
 
@@ -523,7 +543,8 @@ def main(argv=None):
         st_path = LAYER_OUT_DIR / f"layer_{lidx:03d}.safetensors"
         st_tmp = LAYER_OUT_DIR / f"layer_{lidx:03d}.safetensors.tmp"
         save_safetensors(layer_save_tensors, str(st_tmp),
-                         metadata={"quantizer": QUANTIZER, "had_seed": str(HAD_SEED), **layer_meta})
+                         metadata={"quantizer": QUANTIZER, "had_seed": str(HAD_SEED),
+                                   "format_version": FORMAT_VERSION, **layer_meta})
         os.replace(st_tmp, st_path)
         del layer_save_tensors
 
@@ -573,7 +594,9 @@ def main(argv=None):
             os.replace(tmp_ck, RESUME_PT)
 
     expected = sum(v["n_linears"] for v in layer_logs.values())
-    assert len(layer_logs) == num_layers and quantized_count == expected, (len(layer_logs), quantized_count, expected)
+    if len(layer_logs) != num_layers or quantized_count != expected:
+        raise ValueError(f"layer count {len(layer_logs)} (want {num_layers}) or module count "
+                         f"{quantized_count} (want {expected}) is wrong")
     del h_cal_cpu
     gc.collect()
 
