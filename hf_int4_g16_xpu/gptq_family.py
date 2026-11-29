@@ -7,7 +7,9 @@ Hessians come from the rotated inputs: each ``addmm_`` accumulates in FP32 on th
 host Hessian.  Damping depends on the projection group, the block size is 128.  The loop is sequential
 across layers (each layer is calibrated on the outputs of the already quantized layers before it); within
 one layer every group sees the inputs of the BF16 layer.  Supported decoder families: Qwen3.5 text (GDN
-hybrid) and Llama.
+hybrid) and Llama.  Every projection passes a stability guard against RTN (``GroupSolver``): a runaway GPTQ
+solution is retried with stronger damping and finally replaced by the RTN tensors; the outcome is recorded in
+``layer_logs[*]["stability"]`` and in the layer file metadata.
 
 What it writes under ``--stage-dir``:
   v2_gptq_layers/layer_NNN.safetensors  packed q_pack/u_pack/d_row per layer; the safetensors metadata
@@ -69,6 +71,20 @@ DAMP_BY_GROUP = {
     "mlp_in": 0.10,
     "mlp_down": 0.35,
 }
+
+# Stability guard (see GroupSolver).  A GPTQ candidate is kept only when it is finite, its Hessian loss is no
+# worse than RTN's and its weight SQNR is at most GUARD_SQNR_MARGIN_DB below RTN's.  Otherwise the ladder below
+# is walked in order; if nothing passes, the projection falls back to RTN.
+# The margin is a runaway detector, not a quality bar: GPTQ minimises Hessian loss, so a healthy solution can
+# sit well below RTN in plain weight SQNR.  Measured RTN-minus-GPTQ gaps of healthy layers: 0.3 to 1.95 dB on
+# Nanbeige4.3-33B (RTN 22.1 dB), 3.1 dB on the tiny Llama of the pinned test, up to 6.1 dB on synthetic ill
+# conditioned Hessians at loss/RTN 0.41.  The runaway layer was 33.6 dB below RTN.  A 2 dB margin rejected
+# healthy layers (tiny Llama attn_in) and would have changed the pinned scoreboard.
+GUARD_SQNR_MARGIN_DB = 10.0
+GUARD_DIAG_DAMP = (0.10, 0.35, 1.0, 3.0)  # per-channel damping: diag(H) *= 1 + d
+GUARD_ISO_DAMP = (1.0, 3.0, 10.0)  # isotropic damping: diag(H) += damp * mean(diag(H))
+GUARD_DIAG_FLOOR = 1e-6  # x mean(diag(H)), added with the per-channel damping
+GUARD_LOSS_STRIP = 1024  # rows per strip when evaluating tr(D H D^T)
 
 ARMS = ["BF16_reference", "RTN_W4A16", "V2_GPTQ_W4A16", "V2_GPTQ_W4A8"]
 BODY_ARMS = [a for a in ARMS if a != "BF16_reference"]
@@ -196,7 +212,14 @@ def live_w4a8_gemm(Xr: torch.Tensor, Wi8_t: torch.Tensor, D_row: torch.Tensor) -
     return Yi.float() * (sx * D_row[None, :])
 
 
-def compute_cholesky_U_cpu_fp64(H_f64: torch.Tensor, damp: float):
+def compute_cholesky_U_cpu_fp64(H_f64: torch.Tensor, damp: float, diag_rel: float = 0.0):
+    """Upper Cholesky factor of the damped inverse Hessian.
+
+    ``damp`` is isotropic (``damp * mean_diag`` added to every diagonal entry).  ``diag_rel > 0`` is per-channel:
+    every diagonal entry is scaled by ``1 + diag_rel`` and a floor of ``GUARD_DIAG_FLOOR * mean_diag`` is added,
+    which tames a few huge outlier channels without over-damping the normal ones.  ``diag_rel == 0`` is the
+    unchanged default path.
+    """
     H = H_f64.clone()
     dead = torch.diag(H) <= 0.0
     if dead.any():
@@ -204,6 +227,9 @@ def compute_cholesky_U_cpu_fp64(H_f64: torch.Tensor, damp: float):
     mean_diag = float(torch.diag(H).mean().item())
     if mean_diag <= 0.0:
         raise RuntimeError(f"Non-positive Hessian mean diag: {mean_diag}")
+    if diag_rel > 0.0:
+        H.diagonal().mul_(1.0 + diag_rel)
+        H.diagonal().add_(GUARD_DIAG_FLOOR * mean_diag)
     H.diagonal().add_(damp * mean_diag)
     L = torch.linalg.cholesky(H)
     Hi = torch.cholesky_inverse(L)
@@ -254,6 +280,145 @@ def gptq_solve(W_rot_xpu: torch.Tensor, U_xpu: torch.Tensor, dead_xpu: torch.Ten
             W[:, i2:] -= E1 @ U_xpu[i1:i2, i2:]
     _sync(W.device)
     return Q, q_plus8, u_minus1
+
+
+def _finite_or_none(x: float, nd: int = 6):
+    return round(float(x), nd) if math.isfinite(x) else None
+
+
+@torch.no_grad()
+def hessian_loss(w: torch.Tensor, q: torch.Tensor, H: torch.Tensor, strip: int = GUARD_LOSS_STRIP) -> float:
+    """Exact undamped objective ``tr((w-q) H (w-q)^T)`` in row strips (no [N,K] temporary beyond one strip).
+
+    ``H`` is the FP32 mean Hessian on ``w``'s device.  Strips are summed in FP64 on the host; no FP64 runs on
+    the device.
+    """
+    total = 0.0
+    for r0 in range(0, w.shape[0], strip):
+        d = w[r0:r0 + strip] - q[r0:r0 + strip]
+        total += float(((d @ H).mul_(d)).sum(dim=1).cpu().double().sum().item())
+    return total
+
+
+@torch.no_grad()
+def weight_sqnr_db(w: torch.Tensor, q: torch.Tensor, live: torch.Tensor | None = None) -> float:
+    """``10 log10(|w|^2 / |w-q|^2)`` over the live columns (dead input channels carry no Hessian weight)."""
+    if live is not None:
+        w, q = w[:, live], q[:, live]
+    num = float(w.pow(2).sum().item())
+    den = float((w - q).pow(2).sum().item())
+    return 10.0 * math.log10(num / max(den, 1e-30)) if num > 0.0 else float("nan")
+
+
+class GroupSolver:
+    """Full-H GPTQ for the projections of one group, behind a stability guard.
+
+    Plain GPTQ rounds each column under fixed RTN row scales and feeds the rounding error forward through the
+    inverse Hessian.  When ``H`` is ill conditioned, clipping at +-128 row scales feeds back and the weights
+    run away (Nanbeige4.3-33B layer 19 down_proj: wSQNR -11.5 dB against +21.5 dB for RTN).  Every projection
+    is therefore judged against RTN on the exact undamped Hessian loss and on weight SQNR.
+
+    ``solve`` tries the group's default damping first; when it passes, its bytes are exactly those of the
+    unguarded solver.  Otherwise it walks ``GUARD_DIAG_DAMP`` then ``GUARD_ISO_DAMP`` and takes the first
+    passing candidate, and returns the RTN tensors if none passes.
+
+    Host memory: ``H_mean`` (FP64, CPU) stays alive until ``close()``, which is no more than the peak of the
+    Cholesky that already ran on a clone of it.  The FP32 device copy is filled in row chunks.
+    """
+
+    def __init__(self, H_mean: torch.Tensor, damp: float, device, log=None):
+        self.dev = torch.device(device)
+        self.log = log or (lambda msg: print(msg, flush=True))
+        self.H_mean = H_mean
+        U, dead = compute_cholesky_U_cpu_fp64(H_mean, damp)
+        self.U, self.dead = U.to(self.dev), dead.to(self.dev)
+        del U
+        self.live = None if not bool(dead.any()) else (~self.dead)
+        k = H_mean.shape[0]
+        self.H_dev = torch.empty((k, k), device=self.dev, dtype=torch.float32)
+        for r0 in range(0, k, GUARD_LOSS_STRIP):
+            self.H_dev[r0:r0 + GUARD_LOSS_STRIP] = H_mean[r0:r0 + GUARD_LOSS_STRIP].to(self.dev).float()
+        self._esc = None  # (mode, U, dead) of the last escalated candidate, shared by the group's projections
+
+    def close(self) -> None:
+        self.U = self.dead = self.H_dev = self.H_mean = self._esc = None
+        _empty_cache(self.dev)
+
+    def _ladder(self):
+        for d in GUARD_DIAG_DAMP:
+            yield f"gptq_diag_damp_{d:g}", 0.0, d
+        for a in GUARD_ISO_DAMP:
+            yield f"gptq_iso_damp_{a:g}", a, 0.0
+
+    def _factor(self, mode: str, damp: float, diag_rel: float):
+        if self._esc is None or self._esc[0] != mode:
+            self._esc = None
+            U, dead = compute_cholesky_U_cpu_fp64(self.H_mean, damp, diag_rel)
+            self._esc = (mode, U.to(self.dev), dead.to(self.dev))
+            del U
+        return self._esc[1], self._esc[2]
+
+    def solve(self, w_rot: torch.Tensor, d_rtn: torch.Tensor, q_rtn: torch.Tensor, rtn: dict, label: str = "") -> dict:
+        """``q_rtn`` is the dequantized RTN weight (rotated domain) and ``rtn`` its packed tensors on the CPU.
+
+        Returns ``q_rot`` (dequantized chosen solution), ``q_pack``, ``u_pack``, ``d_row`` (on the device) and
+        ``diag`` (JSON-safe stability record).
+        """
+        rtn_sq = weight_sqnr_db(w_rot, q_rtn, self.live)
+        rtn_loss = hessian_loss(w_rot, q_rtn, self.H_dev)
+        attempts = []
+
+        def attempt(mode, U, dead):
+            Q, q_plus8, u_minus1 = gptq_solve(w_rot, U, dead, d_rtn, bs=128)
+            finite = bool(torch.isfinite(Q).all().item())
+            sq = weight_sqnr_db(w_rot, Q, self.live) if finite else float("nan")
+            loss = hessian_loss(w_rot, Q, self.H_dev) if finite else float("nan")
+            ok = finite and loss <= rtn_loss and sq >= rtn_sq - GUARD_SQNR_MARGIN_DB
+            ratio = loss / rtn_loss if rtn_loss > 0.0 else (1.0 if loss <= 0.0 else float("inf"))
+            attempts.append({"mode": mode, "finite": finite, "w_sqnr_db": _finite_or_none(sq, 3),
+                             "loss_ratio_vs_rtn": _finite_or_none(ratio), "passed": bool(ok)})
+            return ok, (Q, q_plus8, u_minus1)
+
+        ok, sol = attempt("gptq_default", self.U, self.dead)
+        mode = "gptq_default"
+        if not ok:
+            first = attempts[0]
+            self.log(f"[GUARD] {label}: default damping fails (wSQNR {first['w_sqnr_db']} dB vs RTN {rtn_sq:.2f} dB, "
+                     f"loss/RTN {first['loss_ratio_vs_rtn']}); walking the damping ladder")
+            del sol
+            for mode, damp, diag_rel in self._ladder():
+                U, dead = self._factor(mode, damp, diag_rel)
+                ok, sol = attempt(mode, U, dead)
+                if ok:
+                    break
+                del sol
+            if not ok:
+                self._esc = None
+                mode = "rtn_fallback"
+                self.log(f"[GUARD] {label}: every damping candidate fails; falling back to RTN")
+            else:
+                self.log(f"[GUARD] {label}: accepted {mode} (wSQNR {attempts[-1]['w_sqnr_db']} dB, "
+                         f"loss/RTN {attempts[-1]['loss_ratio_vs_rtn']})")
+
+        if ok:
+            Q, q_plus8, u_minus1 = sol
+            q_pack, u_pack = pack_native_words(q_plus8, u_minus1)
+            out = {"q_rot": Q, "q_pack": q_pack, "u_pack": u_pack, "d_row": d_rtn}
+            final = attempts[-1]
+        else:
+            out = {"q_rot": q_rtn, "q_pack": rtn["q_pack"], "u_pack": rtn["u_pack"], "d_row": rtn["d_row"].to(self.dev)}
+            final = {"w_sqnr_db": _finite_or_none(rtn_sq, 3), "loss_ratio_vs_rtn": 1.0}
+        out["mode"] = mode
+        out["diag"] = {
+            "solver_mode": mode,
+            "rtn_w_sqnr_db": _finite_or_none(rtn_sq, 3),
+            "gptq_w_sqnr_db": attempts[0]["w_sqnr_db"],
+            "loss_ratio_vs_rtn": attempts[0]["loss_ratio_vs_rtn"],
+            "final_w_sqnr_db": final["w_sqnr_db"],
+            "final_loss_ratio_vs_rtn": final["loss_ratio_vs_rtn"],
+            "attempts": attempts if mode != "gptq_default" else attempts[:1],
+        }
+        return out
 
 
 def group_for_proj(pname: str) -> str:
@@ -491,14 +656,11 @@ def main(argv=None):
         # 3) RTN control (plugin converter recipe) and Full-H GPTQ for every linear of this layer
         gptq_w_bf16, gptq_wi8_t, gptq_drow, rtn_w_bf16 = {}, {}, {}, {}
         layer_save_tensors, layer_meta, layer_w_sqnr = {}, {}, {}
+        layer_stability = {}
         for g in [x for x in ("attn_in", "attn_out", "mlp_in", "mlp_down") if x in group_to_projs]:
             H_mean = H_cpu[g] / float(tok_cnt[g])
-            U_cpu, dead_cpu = compute_cholesky_U_cpu_fp64(H_mean, DAMP_BY_GROUP[g])
             H_cpu[g] = None
-            del H_mean
-            U_xpu = U_cpu.to(DEV)
-            dead_xpu = dead_cpu.to(DEV)
-            del U_cpu, dead_cpu
+            solver = GroupSolver(H_mean, DAMP_BY_GROUP[g], DEV)
 
             with torch.no_grad():
                 for pname in group_to_projs[g]:
@@ -506,37 +668,42 @@ def main(argv=None):
                     signs = get_signs(k)
                     rp = quantize_pack_hf_int4(src_cpu[pname], seed=HAD_SEED, device=DEV)
                     wi8_r = unpack_hf_int4_fast(rp["q_pack"].to(DEV), rp["u_pack"].to(DEV))
-                    rtn_w_bf16[pname] = unrot_noperm_f32(wi8_r.float() * rp["d_row"].to(DEV)[:, None], signs).to(torch.bfloat16)
-                    del rp, wi8_r
+                    q_rtn = wi8_r.float() * rp["d_row"].to(DEV)[:, None]
+                    rtn_w_bf16[pname] = unrot_noperm_f32(q_rtn, signs).to(torch.bfloat16)
+                    del wi8_r
 
                     w_rot = rotate_had_noperm(mods[pname].weight.detach().float(), signs)
                     _, _, d_rtn = _q_u_from_logical(w_rot)
-                    Q_rot, q_plus8, u_minus1 = gptq_solve(w_rot, U_xpu, dead_xpu, d_rtn, bs=128)
-                    q_pack, u_pack = pack_native_words(q_plus8, u_minus1)
+                    sol = solver.solve(w_rot, d_rtn, q_rtn, rp, label=f"L{lidx}.{pname}")
+                    Q_rot, q_pack, u_pack, d_sel = sol["q_rot"], sol["q_pack"], sol["u_pack"], sol["d_row"]
+                    del rp, q_rtn
                     wi8 = unpack_hf_int4_fast(q_pack.to(DEV), u_pack.to(DEV))
-                    Q_rt = wi8.float() * d_rtn[:, None]
+                    Q_rt = wi8.float() * d_sel[:, None]
                     rt_diff = float((Q_rot - Q_rt).abs().max().item())
                     if rt_diff != 0.0:
                         raise ValueError(f"L{lidx}.{pname} pack roundtrip diff {rt_diff}")
                     layer_w_sqnr[pname] = round(10.0 * math.log10(
                         float(w_rot.pow(2).sum().item()) / max(float((w_rot - Q_rt).pow(2).sum().item()), 1e-30)), 3)
+                    layer_stability[pname] = sol["diag"]
 
                     gptq_w_bf16[pname] = unrot_noperm_f32(Q_rt, signs).to(torch.bfloat16)
                     gptq_wi8_t[pname] = wi8.t().contiguous()
-                    gptq_drow[pname] = d_rtn
+                    gptq_drow[pname] = d_sel
                     full_k = prefix + pname
                     layer_save_tensors[full_k + ".q_pack"] = q_pack.cpu().contiguous()
                     layer_save_tensors[full_k + ".u_pack"] = u_pack.cpu().contiguous()
-                    layer_save_tensors[full_k + ".d_row"] = d_rtn.detach().cpu().float().contiguous()
+                    layer_save_tensors[full_k + ".d_row"] = d_sel.detach().cpu().float().contiguous()
                     layer_meta[full_k + ".src_sha256"] = src_sha[pname]
                     layer_meta[full_k + ".packed_sha256"] = packed_sha256(
                         layer_save_tensors[full_k + ".q_pack"], layer_save_tensors[full_k + ".u_pack"],
                         layer_save_tensors[full_k + ".d_row"])
                     layer_meta[full_k + ".had_block"] = str(had_block_for_k(k))
+                    layer_meta[full_k + ".solver_mode"] = sol["mode"]
                     quantized_count += 1
-                    del w_rot, Q_rot, Q_rt, q_plus8, u_minus1, wi8
+                    del w_rot, Q_rot, Q_rt, wi8, sol
 
-            del U_xpu, dead_xpu
+            solver.close()
+            del solver, H_mean
             _empty_cache(DEV)
         del src_cpu
 
@@ -572,8 +739,10 @@ def main(argv=None):
             del gptq_w_bf16, gptq_wi8_t, gptq_drow, rtn_w_bf16
 
         dt = round(time.perf_counter() - tl0, 2)
-        layer_logs[f"L{lidx:03d}"] = {"wall_s": dt, "type": ltype, "n_linears": len(linears), "w_sqnr_db": layer_w_sqnr}
+        layer_logs[f"L{lidx:03d}"] = {"wall_s": dt, "type": ltype, "n_linears": len(linears), "w_sqnr_db": layer_w_sqnr,
+                                       "stability": layer_stability}
         print(f"[L{lidx+1:02d}/{num_layers}] {dt:6.1f}s ({ltype:16s}) down_wSQNR={layer_w_sqnr.get('mlp.down_proj', float('nan')):5.2f} "
+              f"guard_nondefault={sum(v['solver_mode'] != 'gptq_default' for v in layer_stability.values())} "
               f"RSS={peak_rss_gib():5.2f}GiB elapsed={time.perf_counter()-t0_all:7.1f}s", flush=True)
 
         del layer, linears, orig_fwd, mods, H_cpu
@@ -597,6 +766,10 @@ def main(argv=None):
     if len(layer_logs) != num_layers or quantized_count != expected:
         raise ValueError(f"layer count {len(layer_logs)} (want {num_layers}) or module count "
                          f"{quantized_count} (want {expected}) is wrong")
+    solver_mode_counts: dict[str, int] = {}
+    for lg in layer_logs.values():
+        for st in lg.get("stability", {}).values():
+            solver_mode_counts[st["solver_mode"]] = solver_mode_counts.get(st["solver_mode"], 0) + 1
     del h_cal_cpu
     gc.collect()
 
@@ -658,6 +831,9 @@ def main(argv=None):
             "quantizer": QUANTIZER,
             "quantized_modules_count": quantized_count,
             "damp_by_group": DAMP_BY_GROUP,
+            "stability_guard": {"sqnr_margin_db": GUARD_SQNR_MARGIN_DB, "diag_damp_ladder": list(GUARD_DIAG_DAMP),
+                                "iso_damp_ladder": list(GUARD_ISO_DAMP), "diag_floor": GUARD_DIAG_FLOOR,
+                                "solver_modes": solver_mode_counts},
             "corpus": meta,
             "peak_rss_gib": round(peak_rss_gib(), 3),
             "elapsed_sec": round(time.perf_counter() - t0_all, 2),
