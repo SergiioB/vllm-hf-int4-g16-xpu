@@ -206,6 +206,33 @@ def pack_native_words(q_plus8: torch.Tensor, u_minus1: torch.Tensor) -> tuple[to
     return torch.from_numpy(q_out), torch.from_numpy(u_out)
 
 
+def unpack_native_words(q_pack: torch.Tensor, u_pack: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Inverse of :func:`pack_native_words`: ``(q_plus8 [N,K] uint8, u_minus1 [N,K//16] uint8)``.
+
+    Every 32-bit pattern is a legal ``q_pack`` word and every 16-bit pattern a legal
+    ``u_pack`` word, so the unpack never fails; the useful check is that packing the
+    result again gives the same bits (see ``tensor_manifest.verify_pack_unpack``).
+    """
+    import numpy as np
+
+    if q_pack.dtype != torch.int32 or u_pack.dtype != torch.int16:
+        raise ValueError(f"q_pack/u_pack must be int32/int16, got {q_pack.dtype}/{u_pack.dtype}")
+    k8, n = q_pack.shape
+    k = k8 * 8
+    if tuple(u_pack.shape) != (k // 64, n) or k % 64:
+        raise ValueError(f"packed shape mismatch q{tuple(q_pack.shape)} u{tuple(u_pack.shape)}")
+    words = q_pack.detach().cpu().numpy().view(np.uint32).T  # [N, K//8]
+    q = np.empty((n, k // 8, 8), dtype=np.uint8)
+    for b in range(4):
+        q[:, :, b] = (words >> (8 * b)) & 0xF
+        q[:, :, 4 + b] = (words >> (8 * b + 4)) & 0xF
+    uwords = u_pack.detach().cpu().numpy().view(np.uint16).T  # [N, K//64]
+    u = np.empty((n, k // 64, 4), dtype=np.uint8)
+    for j in range(4):
+        u[:, :, j] = (uwords >> (4 * j)) & 0xF
+    return torch.from_numpy(q.reshape(n, k)), torch.from_numpy(u.reshape(n, k // GROUP_SIZE))
+
+
 @torch.no_grad()
 def quantize_pack_hf_int4(
     weight: torch.Tensor,

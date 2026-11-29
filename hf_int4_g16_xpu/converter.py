@@ -49,6 +49,7 @@ from .format import (
     signs_for_k,
     unpack_hf_int4_reference,
 )
+from .tensor_manifest import write_manifest, tensor_sha256
 
 # Routers stay in the source dtype: "router" (Gemma4, Granite router.layer),
 # ".gate." (Qwen/OLMoE/Granite routers) and "shared_expert_gate".
@@ -183,6 +184,74 @@ def _nagel_bias(weight: torch.Tensor, packed: dict, mean_x: torch.Tensor, mean_r
     return bc.cpu().float()
 
 
+class PackedSource:
+    """Precomputed packed tensors (for example closed-loop GPTQ) in place of RTN.
+
+    Each ``*.safetensors`` file under ``root`` holds ``<prefix>.q_pack/.u_pack/.d_row`` and,
+    in its string metadata, ``<prefix>.src_sha256``: the sha256 of the exact source weight
+    bytes the tensors were solved from.  ``take`` refuses a weight whose bytes differ, a
+    shape that does not match, and a prefix it does not hold; ``require_all_taken`` refuses
+    leftovers.  So the export can only pair each source linear with its own solution.
+    """
+
+    def __init__(self, root: Path, seed: int):
+        self.files: dict[str, Path] = {}
+        self.src_sha: dict[str, str] = {}
+        self.taken: set[str] = set()
+        quantizers: set[str] = set()
+        for path in sorted(root.glob("*.safetensors")):
+            with safe_open(str(path), framework="pt", device="cpu") as f:
+                meta = f.metadata() or {}
+                keys = set(f.keys())
+                if meta.get("quantizer"):
+                    quantizers.add(meta["quantizer"])
+                if meta.get("had_seed") != str(seed):
+                    raise ValueError(f"{path.name}: had_seed {meta.get('had_seed')!r} != converter seed {seed}")
+                for key in sorted(keys):
+                    if not key.endswith(".q_pack"):
+                        continue
+                    prefix = key[: -len(".q_pack")]
+                    if prefix in self.files:
+                        raise ValueError(f"packed prefix {prefix} appears in two files")
+                    missing = [r for r in ("u_pack", "d_row") if f"{prefix}.{r}" not in keys]
+                    if missing:
+                        raise ValueError(f"{path.name}: {prefix} has q_pack but no {missing}")
+                    want = meta.get(prefix + ".src_sha256")
+                    if not want:
+                        raise ValueError(f"{path.name}: no src_sha256 metadata for {prefix}")
+                    self.files[prefix] = path
+                    self.src_sha[prefix] = want
+        if not self.files:
+            raise ValueError(f"no packed tensors found under {root}")
+        if len(quantizers) > 1:
+            raise ValueError(f"packed files disagree on the quantizer: {sorted(quantizers)}")
+        self.quantizer = next(iter(quantizers), None)
+
+    def take(self, key: str, weight: torch.Tensor) -> dict[str, torch.Tensor]:
+        prefix = key[: -len(".weight")]
+        if prefix not in self.files:
+            raise ValueError(f"no precomputed packed tensors for {prefix}")
+        got = tensor_sha256(weight)
+        if got != self.src_sha[prefix]:
+            raise ValueError(f"{prefix}: source weight sha256 {got} != packed solution's {self.src_sha[prefix]}")
+        n, k = (int(x) for x in weight.shape)
+        with safe_open(str(self.files[prefix]), framework="pt", device="cpu") as f:
+            packed = {role: f.get_tensor(f"{prefix}.{role}") for role in ("q_pack", "u_pack", "d_row")}
+        want = {"q_pack": ((k // 8, n), torch.int32), "u_pack": ((k // 64, n), torch.int16),
+                "d_row": ((n,), torch.float32)}
+        for role, (shape, dtype) in want.items():
+            if tuple(packed[role].shape) != shape or packed[role].dtype != dtype:
+                raise ValueError(f"{prefix}.{role}: {tuple(packed[role].shape)}/{packed[role].dtype} "
+                                 f"!= {shape}/{dtype}")
+        self.taken.add(prefix)
+        return packed
+
+    def require_all_taken(self) -> None:
+        left = sorted(set(self.files) - self.taken)
+        if left:
+            raise ValueError(f"{len(left)} precomputed packed modules were not used, first {left[:6]}")
+
+
 def resolve_biascorr_scope(scope: str | None, biascorr: bool, corpus: str | None) -> str:
     requested = bool(biascorr or corpus)
     if scope is None:
@@ -305,8 +374,12 @@ def convert(
     quantize_fn=quantize_pack_hf_int4,
     biascorr_scope: str | None = None,
     cal_chat_template: bool = False,
+    packed_from: str | Path | None = None,
 ) -> dict:
     scope = resolve_biascorr_scope(biascorr_scope, biascorr, biascorr_corpus)
+    if packed_from is not None and scope != "none":
+        raise ValueError("--packed-from writes precomputed weights as they are; BiasCorr is not supported with it")
+    packed_source = PackedSource(Path(packed_from), seed) if packed_from is not None else None
     if cal_chat_template and scope == "none":
         raise ValueError("--cal-chat-template does nothing without BiasCorr calibration (--biascorr-scope is none)")
     src = Path(input_dir)
@@ -345,6 +418,8 @@ def convert(
         skipped=lambda name: should_skip(name, patterns), opted_out=bf16_expert_keys,
     )
     require_packable(expert_sources)
+    if packed_source is not None and expert_sources:
+        raise ValueError("--packed-from covers dense decoder linears only; this checkpoint has routed experts")
     expert_keys = {k for source in expert_sources for k in source.keys}
 
     quantizable = []
@@ -426,7 +501,10 @@ def convert(
             block = had_block_for_k(k)
             print(f"[convert] quantize {key} [{n},{k}] Had{block}", flush=True)
             w = read(key)
-            packed = quantize_fn(w, seed=seed, device=device)
+            if packed_source is not None:
+                packed = packed_source.take(key, w)
+            else:
+                packed = quantize_fn(w, seed=seed, device=device)
             prefix = key[: -len(".weight")]
             writer.add(prefix + ".q_pack", packed["q_pack"])
             writer.add(prefix + ".u_pack", packed["u_pack"])
@@ -500,6 +578,8 @@ def convert(
     finally:
         shard_handles.clear()
 
+    if packed_source is not None:
+        packed_source.require_all_taken()
     weight_map_out, shard_names, total_bytes = writer.finish()
 
     unique_ks = sorted({int(shape[1]) for shape in quant_shapes.values()} | expert_ks)
@@ -539,6 +619,8 @@ def convert(
                 "<ns>.<e>.<gate_proj|up_proj|down_proj>.<qweight=q_pack|scales=u_pack|"
                 "scale_super=d_row|bias_corr>"
             )
+    if packed_source is not None:
+        qconfig["quantizer"] = packed_source.quantizer or "precomputed"
     if calibration_info:
         qconfig["calibration"] = calibration_info
         qconfig["cal_token_sha256"] = calibration_info.get("cal_token_sha256")
@@ -562,8 +644,9 @@ def convert(
     (dst / "quantization_config.json").write_text(json.dumps(qconfig, indent=2) + "\n")
 
     # Fail-closed shard reload verification: every indexed key must reopen with
-    # exactly the shape/dtype intended at write time.  Packed scales must be
-    # finite positive FP32 and corrections finite FP32 before publication.
+    # exactly the shape/dtype intended at write time.  Values (finite positive
+    # d_row, finite bias_corr, pack/unpack round trip) are checked by the tensor
+    # manifest step below, before publication.
     verified = 0
     for shard in shard_names:
         with safe_open(str(dst / shard), framework="pt", device="cpu") as f:
@@ -580,15 +663,10 @@ def convert(
                     raise ValueError(
                         f"reloaded tensor {key} metadata mismatch: {shape}/{dtype} != {tuple(want_shape)}/{want_dtype}"
                     )
-                if key.endswith((".d_row", "." + EXPERT_TENSOR_SUFFIXES["d_row"])):
-                    vals = f.get_tensor(key)
-                    if vals.dtype != torch.float32 or not torch.isfinite(vals).all() or not (vals > 0).all():
-                        raise ValueError(f"d_row tensor {key} is not finite positive fp32")
-                elif key.endswith(".bias_corr"):
-                    vals = f.get_tensor(key)
-                    if vals.dtype != torch.float32 or not torch.isfinite(vals).all():
-                        raise ValueError(f"bias_corr tensor {key} is not finite fp32")
                 verified += 1
+
+    # Hash every tensor as written, check d_row/bias_corr values and the pack/unpack round trip.
+    tensor_manifest = write_manifest(dst, weight_map_out, qconfig["format_version"])
 
     # Publish the index only after verification.  The report is part of the
     # staged artifact; os.replace then atomically exposes one complete generation.
@@ -605,6 +683,9 @@ def convert(
         "quantized_modules": len(manifest),
         "shards": shard_names,
         "reload_verified_tensors": verified,
+        "tensor_sha256_manifest": {"file": "tensor_sha256_manifest.json",
+                                   "tensor_count": tensor_manifest["tensor_count"],
+                                   "verification": tensor_manifest["verification"]},
         "total_bytes": total_bytes,
         "calibration": calibration_info,
         "cal_chat_template": bool(cal_chat_template),
@@ -638,6 +719,8 @@ def main(argv=None):
                          "and generation prompt; fails if the tokenizer has none")
     ap.add_argument("--dry-run-mapping", action="store_true", help="Only audit decoder linear mapping; write nothing")
     ap.add_argument("--had-seed", type=int, default=HAD_SEED)
+    ap.add_argument("--packed-from", default=None,
+                    help="Folder of precomputed packed layer files (e.g. closed-loop GPTQ) to write instead of RTN")
     args = ap.parse_args(argv)
     if args.dry_run_mapping:
         report = dry_run_layer_mapping(args.input_dir, args.skip_patterns)
@@ -654,6 +737,7 @@ def main(argv=None):
         seed=args.had_seed,
         biascorr_scope=args.biascorr_scope,
         cal_chat_template=args.cal_chat_template,
+        packed_from=args.packed_from,
     )
 
 
