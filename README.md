@@ -30,16 +30,18 @@ python3 convert_hf_int4_g16.py \
 
 `--cal-mode mixed_train` needs the `datasets` package and the `Salesforce/wikitext` dataset. On one B70, converting `Qwen3.8-27B` took 691.7 s with 10.9 GiB peak host RSS and 2.38 GiB peak calibration VRAM.
 
-`--packed-from DIR` writes precomputed packed tensors instead of rounding each weight to nearest (RTN). `DIR` holds the layer files that [`quantize_gptq.py`](#full-h-gptq-checkpoints-v2) writes. Each layer file stores, for every projection, `q_pack`, `u_pack` and `d_row`, plus the SHA-256 of the exact BF16 source weight it was solved from. The converter refuses to export when:
+`--packed-from DIR` writes precomputed packed tensors instead of rounding each weight to nearest (RTN). `DIR` holds the layer files that [`quantize_gptq.py`](#full-h-gptq-checkpoints-v2) writes. Each layer file stores, for every projection, `q_pack`, `u_pack` and `d_row`, plus, in its metadata, the SHA-256 of the exact BF16 source weight it was solved from (`src_sha256`), the SHA-256 of the three packed tensors (`packed_sha256`), the Hadamard block (`had_block`) and the `format_version`. The converter refuses to export when:
 
 - a source weight's bytes differ from that digest (tampered or different model revision),
 - a source linear has no packed solution, or a packed solution has no source linear,
-- a layer file has another `had_seed` than the converter, lacks a digest or a scale tensor, or holds a tensor of the wrong shape or dtype,
+- a layer file has another `had_seed` or `format_version` than the converter, lacks a digest, a `had_block` or a scale tensor, or holds a tensor of the wrong shape or dtype,
+- a packed tensor was edited after the solve (`packed_sha256` differs), or a projection's `had_block` differs from the one its weight width needs,
+- a layer file is a symbolic link or resolves outside `DIR`,
 - `--biascorr*` is also set, or the checkpoint has routed experts (dense decoder linears only).
 
 When the layer files hold the RTN solution, the export equals the RTN export except for a `"quantizer"` entry in `quantization_config.json` and `config.json` (`tests/test_packed_from.py`).
 
-Every export also writes `tensor_sha256_manifest.json`: for each tensor its name, shard file, dtype, shape and the SHA-256 of its raw bytes. The exporter hashes the shards after writing them, checks that every `d_row` is finite and positive, and unpacks and repacks every `q_pack`/`u_pack` pair (the bits must round-trip, and a second, independent decoder must agree). The manifest records how many tensors passed each check. Anyone can verify a downloaded or rebuilt checkpoint:
+Every export also writes `tensor_sha256_manifest.json`: schema `hf_int4_g16_tensor_sha256/1`. For each tensor it lists the name, shard file, safetensors dtype (`BF16`, `F32`, `I16`, `I32`), shape, `numel`, `payload_nbytes` and the SHA-256 of its raw bytes. A `files` section lists the SHA-256 and size of every other file in the folder (`config.json`, `quantization_config.json`, the index, tokenizer and template files), so a changed `had_seed` or tokenizer is detected too; only the manifest itself and the conversion report are left out. The cookbook's `tools/eval-diff/verify_public_hf_checkpoint.py` reads the same schema without torch. The exporter hashes the shards after writing them, checks that every `d_row` is finite and positive, and unpacks and repacks every `q_pack`/`u_pack` pair (the bits must round-trip, and a second, independent decoder must agree). The manifest records how many tensors passed each check. Anyone can verify a downloaded or rebuilt checkpoint:
 
 ```bash
 python3 -m hf_int4_g16_xpu.tensor_manifest /path/to/checkpoint --pack-unpack
@@ -67,8 +69,8 @@ The Hadamard block follows from each projection's input width `K`: 128 when `K %
 
 | Format | Contents | Loads in |
 |---|---|---|
-| `hf_int4_g16/1` | Dense, Had128 only. Same bytes as 0.1.0 writes. | 0.1.0, 0.2.0, 0.3.0 candidate |
-| `hf_int4_g16/2` | Any Had64 projection or packed experts. | 0.2.0, 0.3.0 candidate |
+| `hf_int4_g16/1` | Dense, Had128 only. Same bytes as 0.1.0 writes. | 0.1.0, 0.2.0, 0.3.0 |
+| `hf_int4_g16/2` | Any Had64 projection or packed experts. | 0.2.0, 0.3.0 |
 
 A `/2` manifest must carry exactly `"had_block_rule": "per projection: 128 if K % 128 == 0 else 64"` and no top-level `hadamard_block`. Per-module entries carry `had_block` only. Integer fields must be JSON integers: `64.0` and `true` are rejected. Another block schedule, such as Had128 blocks with a Had64 tail, needs a new format version.
 
@@ -97,7 +99,7 @@ RTN rounds every weight on its own. The GPTQ path solves each layer against cali
 
 Method: full-Hessian uncentered GPTQ in the rotated basis (sign flips, then Had128). FP64 Hessians, damping by projection group (`attn_in` 0.05, `attn_out` 0.05, `mlp_in` 0.10, `mlp_down` 0.35), block size 128. The 4-bit group-scale code is chosen per 16-weight group, and `d_row` comes from RTN. Supported source families: Qwen3.5 text (hybrid GDN) and Llama-style dense decoders. Any `K` must be a multiple of 128.
 
-You need: the pinned image above with one B70 passed through, the BF16 source checkpoint (`config.json`, tokenizer files, `model.safetensors.index.json`, shards), and the `wikitext-2-raw-v1` parquet files (`train-*.parquet`, `test-*.parquet`) from the `Salesforce/wikitext` dataset. Plan for about 0.6x of the BF16 size in free disk on top of the source (layer files, resume file and the export; inferred from a 33B plan, not measured on this version). Hessians are FP64 `K x K` per projection group: 3.9 GB at `K = 22016`. The Exp 19-Full run on `Qwen3.8-27B` peaked at about 30 GiB host RSS; this packaged version has not been re-measured on a real model.
+You need: the pinned image above with one B70 passed through, the BF16 source checkpoint (`config.json`, tokenizer files, `model.safetensors.index.json`, shards), and the `wikitext-2-raw-v1` parquet files (`train-*.parquet`, `test-*.parquet`) from the `Salesforce/wikitext` dataset. Plan for about 0.6x of the BF16 size in free disk on top of the source (layer files, resume file and the export; inferred from a 33B plan, not measured on this version). Hessians are FP64 `K x K` per projection group (accumulated in FP32 on the device for 8 micro-batches, then added to the FP64 host Hessian): 3.9 GB at `K = 22016`. The Exp 19-Full run on `Qwen3.8-27B` peaked at about 30 GiB host RSS; this packaged version has not been re-measured on a real model.
 
 ```bash
 BF16=/path/to/model-bf16 WT2=/path/to/wikitext-2-raw-v1 WORK=/path/to/workdir   # run inside the image
@@ -138,7 +140,8 @@ vllm serve /path/to/Qwen3.8-27B-HF-INT4-G16-BC \
 
 | Variable | Values | Effect |
 |---|---|---|
-| `HF_INT4_G16_MODE` | `w4a16` (default), `auto`, `w4a8` | `auto` uses native W4A16 for batch sizes 1 to 8 and native INT8 DPAS W4A8 from 9 up. W4A8 rounds activations to INT8. `w4a16` runs batches above 8 on Triton and logs it once. |
+| `HF_INT4_G16_MODE` | `w4a16` (default), `auto`, `w4a8` | `auto` uses native W4A16 for batch sizes 1 to `HF_INT4_G16_DECODE_MAX_M` (4 by default) and native INT8 DPAS W4A8 above that. W4A8 rounds activations to INT8. `w4a16` runs batches 1 to 8 on the native decode and batches above 8 on Triton, and logs that once. |
+| `HF_INT4_G16_DECODE_MAX_M` | `4` (default), `8` | Largest batch that `HF_INT4_G16_MODE=auto` runs as W4A16 decode. `4` is the 0.2.0 policy. `8` is an opt-in: at M = 8 the W4A8 DPAS kernel is faster than the 8-row W4A16 decode (164 µs against 253 µs per call in the Phase A kernel measurement). Any other value raises `ValueError` when the first layer loads. To go back to 0.2.0 behavior, unset it. |
 | `HF_INT4_G16_BACKEND` | `auto` (default), `native`, `triton` | `auto` falls back to Triton when the native kernels cannot run a layer and logs the cause once per layer shape. `native` raises instead. `triton` runs the reference kernels. |
 | `HF_INT4_G16_BIASCORR_MODE` | `default`, `off`, `neg_zero` | Load the stored `.bias_corr` tensors, skip them, or load `-0.0f` for a bit-identity check. |
 
@@ -159,7 +162,7 @@ docker run --rm --network none -v "$PWD":/work -w /work -e PYTHONPATH=/work \
   --entrypoint python3 vllm/vllm-openai-xpu:v0.31.0 -m pytest tests -q
 ```
 
-The 0.3.0 candidate has not had its GPU chain run yet. New or changed GPU tests: M = 1 to 8 decode against the Triton path, row-by-row M-invariance of the fused decode kernels (K = 256, 640, 22016), the wide-K oracle tests (K = 17536, 19968, 22016), both zebins admitted once, and XPU-graph replay at M = 5 and 16.
+The 0.3.0 chain: `python3 -m pytest tests -q` inside the image above with one B70 passed through gave 825 passed, 0 failed, 0 skipped in 371 s (88 of them need no GPU). New or changed GPU tests in 0.3.0: M = 1 to 8 decode against the Triton path, row-by-row M-invariance of the fused decode kernels (K = 256, 640, 22016), the wide-K oracle tests (K = 17536, 19968, 22016), both zebins admitted once, XPU-graph replay at M = 5 and 16, and an INT32 saturation test (all activations 127 or -128, all weights `q*u = -128`, `K = 131008`, exact sum).
 
 `bench_moe.py` measures one routed-expert layer, and `bench_moe_grouped.py` compares the pair path, the grouped path and vLLM's BF16 experts. `e2e_vllm_moe.py` converts tiny random MoE models, runs them in a full `vllm.LLM` engine with XPU graphs and with `--enforce-eager`, and scores both against an FP32 transformers model holding the dequantized weights. It needs the package installed.
 
@@ -193,6 +196,6 @@ Prefill is faster and single-user decode is slower (about 10 to 12% vs shipped G
 - NemotronH experts do not load: they are non-gated, and the MoE method supports gated activations only. Had64 removes the `K=1856` width limit, not this one.
 - Had64 rotates every block of a projection at width 64. On `google/gemma-4-26B-A4B-it` (`K=704` and `K=2112`, `E=128`), uniform Had64 with chat-calibrated `shared_only` BiasCorr passed both the 3-check and 4-check OOD chat KL gates (`0.138 -> 0.097` WT2, `0.193 -> 0.138` Code, `1.167 -> 0.982` OOD), was not worse than mixed `128+64` (`Exp 17B`), and stacked additively with BiasCorr without cancelling (`Had64 -0.022`, `BiasCorr -0.058`, both `-0.070`, interaction CI `[-0.008, +0.027]`). Uniform Had64 has not yet been KL-gated on other `K % 128 == 64` MoE architectures (`Qwen3.6-35B-A3B` has every quantized `K` divisible by `128`).
 - With tensor parallelism above 1, row-parallel layers use W4A16 and add `bias_corr` on rank 0 only. Live two-GPU vLLM collectives have not been benchmarked.
-- The native kernels use Intel 2D block I/O, so they need the effective base address of `q_pack` aligned to 64 bytes, `N >= 16` and `N % 16 == 0`. The W4A8 DPAS path also needs `N >= 32`. They need `K % 64 == 0` and `K <= 132096` (`NATIVE_K_MAX`): W4A8 sums INT8 activations (at most 127) times INT8 weights `q*u` (at most 128) in INT32, which allows `K` up to 132,104, and 132,096 is the largest multiple of 64 below that. W4A16 accumulates in FP32 and has no bound of its own. Under `auto`, other shapes and views run on Triton and log a warning once per layer shape and cause; `native` raises with the cause. W4A8 rejects `K > 132096`. The kernels' shared-memory buffers do not depend on `K` (source reading); widths above 17408 have run on the XPU only through the tests listed under Test, which have not been run yet for 0.3.0.
+- The native kernels use Intel 2D block I/O, so they need the effective base address of `q_pack` aligned to 64 bytes, `N >= 16` and `N % 16 == 0`. The W4A8 DPAS path also needs `N >= 32`. They need `K % 64 == 0` and `K <= 131008` (`NATIVE_K_MAX`): W4A8 sums INT8 activations (any value in `[-128, 127]`, because a caller-owned INT8 tensor may hold `-128`) times INT8 weights `q*u` (at most 128 in magnitude) in INT32, which allows `K` up to 131,071, and 131,008 is the largest multiple of 64 below that (`131008 * 128 * 128 = 2,146,435,072`). W4A16 accumulates in FP32 and has no bound of its own. Under `auto`, other shapes and views run on Triton and log a warning once per layer shape and cause; `native` raises with the cause. W4A8 rejects `K > 131008`. The kernels' shared-memory buffers do not depend on `K` (source reading); widths above 17408 have run on the XPU only through the tests listed under Test (825 passed, 0 skipped, on one B70 for 0.3.0).
 - One known layer falls off the native path under this rule: the Mamba `in_proj` of the tiny GraniteMoeHybrid smoke model is `[1064, 256]` (`1064 % 16 == 8`), so its single-token decode runs on Triton. 0.1.0's `N % 8` rule would have kept it native. Hybrid models whose `in_proj` width follows the same formula are likely affected too (not checked on a real checkpoint). Every dense layer of the Qwen3.8-27B `/1` checkpoint has `N % 16 == 0`.
 - The on-disk layout `xe2_dpas_native_v1` is specific to this plugin. It is not a GPTQ or AWQ interchange format.
