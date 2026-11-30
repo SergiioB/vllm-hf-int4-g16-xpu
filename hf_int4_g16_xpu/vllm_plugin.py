@@ -197,6 +197,9 @@ class HFInt4G16Config(QuantizationConfig):
         self.mamba_registered_as_mixer = False
         self.k_eq_v_layers: frozenset[int] = frozenset()
         self.model_dropped_modules: frozenset[str] = frozenset()
+        # Draft models whose layers are numbered after the target's (DFlash: layers.64..68 at runtime,
+        # layers.0..4 in the checkpoint).  0 = no shift.
+        self.draft_layer_offset = 0
 
     def __repr__(self):
         return (f"HFInt4G16Config(format_version={self.format_version}, group_size={self.group_size}, "
@@ -250,6 +253,14 @@ class HFInt4G16Config(QuantizationConfig):
         if hf_config is None:
             return
         text = getattr(hf_config, "text_config", None) or hf_config
+        self.draft_layer_offset = 0
+        if any("DFlash" in str(arch) for arch in (getattr(hf_config, "architectures", None) or [])):
+            offset = getattr(text, "num_target_layers", None)
+            if not isinstance(offset, int) or isinstance(offset, bool) or offset <= 0:
+                raise ValueError(
+                    f"hf_int4_g16: a DFlash draft config needs a positive integer num_target_layers, got {offset!r}"
+                )
+            self.draft_layer_offset = offset
         # GraniteMoeHybrid registers `self.mamba` but passes the prefix "...mixer".
         self.mamba_registered_as_mixer = getattr(text, "model_type", None) == "granitemoehybrid"
         layers = getattr(text, "num_hidden_layers", 0) or 0
@@ -584,10 +595,36 @@ class HFInt4G16Config(QuantizationConfig):
             return f"had_block {meta.get('had_block')!r} does not match K={k} (expected {had_block_for_k(k)})"
         return None
 
+    def _checkpoint_layer_key(self, key: str) -> str:
+        """Map a runtime draft layer key (``layers.<target layers + i>.``) to the checkpoint's ``layers.<i>.``.
+
+        Refuses what the shift cannot place without guessing: a layer below the offset (a target layer asked of the
+        draft's config), and a checkpoint that already holds the runtime layer number (its own numbering is then
+        unknown).  Keys outside ``layers.<n>.`` (``fc``, ``norm``, ``mtp.*``) are unchanged.
+        """
+        if not self.draft_layer_offset:
+            return key
+        m = re.match(r"layers\.(\d+)\.", key)
+        if m is None:
+            return key
+        runtime = int(m[1])
+        if runtime < self.draft_layer_offset:
+            raise ValueError(
+                f"hf_int4_g16: {key} is below the draft layer offset {self.draft_layer_offset} "
+                f"(num_target_layers); a draft layer is numbered offset + i"
+            )
+        if any(name.startswith(f"layers.{runtime}.") for name in (*self.quantized_modules, *self.moe_modules)):
+            raise ValueError(
+                f"hf_int4_g16: ambiguous layer numbering: the checkpoint holds layers.{runtime} and the draft "
+                f"offset {self.draft_layer_offset} also maps runtime layers.{runtime} to layers."
+                f"{runtime - self.draft_layer_offset}"
+            )
+        return f"layers.{runtime - self.draft_layer_offset}.{key[m.end():]}"
+
     def _moe_namespace_for(self, prefix: str) -> str | None:
         if not self.moe_modules or VISION_PARTS & set(prefix.split(".")):
             return None
-        key = _norm_key(prefix)
+        key = self._checkpoint_layer_key(_norm_key(prefix))
         # GraniteMoeHybrid names its RoutedExperts "...block_sparse_moe" while
         # the checkpoint namespace is "...block_sparse_moe.experts".
         return next((c for c in (key, f"{key}.experts") if c in self.moe_modules), None)
@@ -595,7 +632,7 @@ class HFInt4G16Config(QuantizationConfig):
     def _members_for(self, prefix: str) -> list[str] | None:
         if VISION_PARTS & set(prefix.split(".")) or not self.quantized_modules:
             return None
-        key = _norm_key(prefix)
+        key = self._checkpoint_layer_key(_norm_key(prefix))
         candidates = [key]
         if self.mamba_registered_as_mixer and ".mixer." in key:
             candidates.append(key.replace(".mixer.", ".mamba."))
