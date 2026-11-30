@@ -170,27 +170,38 @@ def _nagel_bias(weight: torch.Tensor, packed: dict, mean_x: torch.Tensor, mean_r
     return bc.cpu().float()
 
 
+# Packed role -> on-disk suffix, for dense linears and for routed-expert matrices.  A layer file holds either set.
+_PACKED_SUFFIXES = (
+    {"q_pack": "q_pack", "u_pack": "u_pack", "d_row": "d_row"},
+    {role: EXPERT_TENSOR_SUFFIXES[role] for role in ("q_pack", "u_pack", "d_row")},
+)
+_PACKED_FORMATS = (FORMAT_VERSION, FORMAT_VERSION_V2)
+
+
 class PackedSource:
     """Precomputed packed tensors (for example closed-loop GPTQ) in place of RTN.
 
-    Each ``*.safetensors`` file under ``root`` holds ``<prefix>.q_pack/.u_pack/.d_row`` and,
+    Each ``*.safetensors`` file under ``root`` holds ``<prefix>.q_pack/.u_pack/.d_row`` for a dense linear or
+    ``<prefix>.qweight/.scales/.scale_super`` for one routed-expert matrix (``<ns>.<e>.<proj>``) and,
     in its string metadata, ``format_version``, ``had_seed`` and per prefix ``src_sha256``
     (the sha256 of the exact source weight bytes the tensors were solved from),
-    ``packed_sha256`` (the sha256 of the three packed tensors) and ``had_block``.  ``take``
-    refuses a weight whose bytes differ, packed bytes that differ from their digest, a
-    Hadamard block that differs from the weight's, a shape that does not match, and a prefix
-    it does not hold; ``require_all_taken`` refuses leftovers.  Symbolic links and files that
-    resolve outside ``root`` are refused.  So the export can only pair each source linear
-    with its own, unedited solution.
+    ``packed_sha256`` (the sha256 of the three packed tensors) and ``had_block``.  ``take`` refuses a weight
+    whose bytes differ, packed bytes that differ from their digest, a Hadamard block that differs from the
+    weight's, a shape that does not match, and a prefix it does not hold; ``require_all_taken`` refuses
+    leftovers; ``require_format`` refuses layer files whose ``format_version`` is not the one this export
+    writes.  Symbolic links and files that resolve outside ``root`` are refused.  So the export can only pair
+    each source matrix with its own, unedited solution.
     """
 
     def __init__(self, root: Path, seed: int):
         self.files: dict[str, Path] = {}
+        self.names: dict[str, dict[str, str]] = {}
         self.src_sha: dict[str, str] = {}
         self.packed_sha: dict[str, str] = {}
         self.had_block: dict[str, str] = {}
         self.taken: set[str] = set()
         quantizers: set[str] = set()
+        formats: set[str] = set()
         real_root = root.resolve()
         for path in sorted(root.glob("*.safetensors")):
             if path.is_symlink():
@@ -204,46 +215,56 @@ class PackedSource:
                     quantizers.add(meta["quantizer"])
                 if meta.get("had_seed") != str(seed):
                     raise ValueError(f"{path.name}: had_seed {meta.get('had_seed')!r} != converter seed {seed}")
-                if meta.get("format_version") != FORMAT_VERSION:
+                if meta.get("format_version") not in _PACKED_FORMATS:
                     raise ValueError(
-                        f"{path.name}: format_version {meta.get('format_version')!r} != {FORMAT_VERSION!r}")
-                for key in sorted(keys):
-                    if not key.endswith(".q_pack"):
-                        continue
-                    prefix = key[: -len(".q_pack")]
-                    if prefix in self.files:
-                        raise ValueError(f"packed prefix {prefix} appears in two files")
-                    missing = [r for r in ("u_pack", "d_row") if f"{prefix}.{r}" not in keys]
-                    if missing:
-                        raise ValueError(f"{path.name}: {prefix} has q_pack but no {missing}")
-                    for field, table in (("src_sha256", self.src_sha), ("packed_sha256", self.packed_sha),
-                                         ("had_block", self.had_block)):
-                        value = meta.get(f"{prefix}.{field}")
-                        if not value:
-                            raise ValueError(f"{path.name}: no {field} metadata for {prefix}")
-                        table[prefix] = value
-                    self.files[prefix] = path
+                        f"{path.name}: format_version {meta.get('format_version')!r} is not one of {_PACKED_FORMATS}")
+                formats.add(meta["format_version"])
+                for names in _PACKED_SUFFIXES:
+                    for key in sorted(k for k in keys if k.endswith("." + names["q_pack"])):
+                        prefix = key[: -len(names["q_pack"]) - 1]
+                        if prefix in self.files:
+                            raise ValueError(f"packed prefix {prefix} appears in two files")
+                        missing = [r for r in ("u_pack", "d_row") if f"{prefix}.{names[r]}" not in keys]
+                        if missing:
+                            raise ValueError(f"{path.name}: {prefix} has {names['q_pack']} but no {missing}")
+                        for field, table in (("src_sha256", self.src_sha), ("packed_sha256", self.packed_sha),
+                                             ("had_block", self.had_block)):
+                            value = meta.get(f"{prefix}.{field}")
+                            if not value:
+                                raise ValueError(f"{path.name}: no {field} metadata for {prefix}")
+                            table[prefix] = value
+                        self.files[prefix] = path
+                        self.names[prefix] = names
         if not self.files:
             raise ValueError(f"no packed tensors found under {root}")
         if len(quantizers) > 1:
             raise ValueError(f"packed files disagree on the quantizer: {sorted(quantizers)}")
+        if len(formats) > 1:
+            raise ValueError(f"packed files disagree on format_version: {sorted(formats)}")
         self.quantizer = next(iter(quantizers), None)
+        self.format_version = next(iter(formats))
 
-    def take(self, key: str, weight: torch.Tensor) -> dict[str, torch.Tensor]:
-        prefix = key[: -len(".weight")]
+    def require_format(self, version: str) -> None:
+        if self.format_version != version:
+            raise ValueError(f"packed files carry format_version {self.format_version!r} but this export is {version!r}: "
+                             "they were solved for a different Hadamard-block or expert layout")
+
+    def take(self, prefix: str, weight: torch.Tensor) -> dict[str, torch.Tensor]:
+        """The packed ``q_pack``/``u_pack``/``d_row`` of ``prefix`` (dense linear or ``<ns>.<e>.<proj>``) for ``weight``."""
         if prefix not in self.files:
             raise ValueError(f"no precomputed packed tensors for {prefix}")
         got = tensor_sha256(weight)
         if got != self.src_sha[prefix]:
             raise ValueError(f"{prefix}: source weight sha256 {got} != packed solution's {self.src_sha[prefix]}")
         n, k = (int(x) for x in weight.shape)
+        names = self.names[prefix]
         with safe_open(str(self.files[prefix]), framework="pt", device="cpu") as f:
-            packed = {role: f.get_tensor(f"{prefix}.{role}") for role in ("q_pack", "u_pack", "d_row")}
+            packed = {role: f.get_tensor(f"{prefix}.{names[role]}") for role in ("q_pack", "u_pack", "d_row")}
         want = {"q_pack": ((k // 8, n), torch.int32), "u_pack": ((k // 64, n), torch.int16),
                 "d_row": ((n,), torch.float32)}
         for role, (shape, dtype) in want.items():
             if tuple(packed[role].shape) != shape or packed[role].dtype != dtype:
-                raise ValueError(f"{prefix}.{role}: {tuple(packed[role].shape)}/{packed[role].dtype} "
+                raise ValueError(f"{prefix}.{names[role]}: {tuple(packed[role].shape)}/{packed[role].dtype} "
                                  f"!= {shape}/{dtype}")
         block = str(had_block_for_k(k))
         if self.had_block[prefix] != block:
@@ -259,6 +280,16 @@ class PackedSource:
         if left:
             raise ValueError(f"{len(left)} precomputed packed modules were not used, first {left[:6]}")
 
+    def solver_modes(self) -> dict[str, int]:
+        """Count of packed matrices per ``solver_mode`` recorded by the quantizer (empty when it recorded none)."""
+        counts: dict[str, int] = {}
+        for path in sorted(set(self.files.values())):
+            with safe_open(str(path), framework="pt", device="cpu") as f:
+                for key, value in (f.metadata() or {}).items():
+                    if key.endswith(".solver_mode") and key[: -len(".solver_mode")] in self.files:
+                        counts[value] = counts.get(value, 0) + 1
+        return dict(sorted(counts.items()))
+
 
 def resolve_biascorr_scope(scope: str | None, biascorr: bool, corpus: str | None) -> str:
     requested = bool(biascorr or corpus)
@@ -271,7 +302,7 @@ def resolve_biascorr_scope(scope: str | None, biascorr: bool, corpus: str | None
     return scope
 
 
-def _metadata_reader(src: Path, wmap: dict[str, str]):
+def metadata_reader(src: Path, wmap: dict[str, str]):
     """``(read, meta)`` over the source shards, keeping at most two handles open."""
     handles: dict = {}
 
@@ -315,7 +346,7 @@ def dry_run_layer_mapping(input_dir: str | Path, skip_patterns: str = DEFAULT_SK
     # "k_not_multiple_128" counts widths no Hadamard block fits (not 128 and not 64).
     excluded = {"skip_pattern_or_not_linear": 0, "k_not_multiple_128": 0, "rank_or_shape": 0}
     examples = {"skipped": [], "quantized": []}
-    _, meta_for, shard_handles = _metadata_reader(src, wmap)
+    _, meta_for, shard_handles = metadata_reader(src, wmap)
 
     try:
         bf16_expert_keys: set[str] = set()
@@ -352,6 +383,7 @@ def dry_run_layer_mapping(input_dir: str | Path, skip_patterns: str = DEFAULT_SK
     return {
         "input": str(src),
         "decoder_linear_candidates": len(candidates),
+        "had64_linears": sum(c["shape"][1] % HADAMARD_BLOCK != 0 for c in candidates),
         "layers_covered": len(layers),
         "first_layer": layers[0] if layers else None,
         "last_layer": layers[-1] if layers else None,
@@ -418,7 +450,7 @@ def convert(
     all_keys = sorted(wmap)
 
     # First pass over metadata only: decide quantization set.
-    read, meta_for, shard_handles = _metadata_reader(src, wmap)
+    read, meta_for, shard_handles = metadata_reader(src, wmap)
     config = _source_config(src)
     bf16_expert_keys: set[str] = set()
     expert_sources = scan_experts(
@@ -426,8 +458,6 @@ def convert(
         skipped=lambda name: should_skip(name, patterns), opted_out=bf16_expert_keys,
     )
     require_packable(expert_sources)
-    if packed_source is not None and expert_sources:
-        raise ValueError("--packed-from covers dense decoder linears only; this checkpoint has routed experts")
     expert_keys = {k for source in expert_sources for k in source.keys}
 
     quantizable = []
@@ -447,6 +477,10 @@ def convert(
         n, k = shape
         quantizable.append((key, tuple(shape)))
     shard_handles.clear()
+    # hf_int4_g16/2 as soon as a Had64 projection or a packed expert bank exists (decided here, before any write).
+    version_2 = bool(expert_sources) or any(had_block_for_k(shape[1]) == 64 for _, shape in quantizable)
+    if packed_source is not None:
+        packed_source.require_format(FORMAT_VERSION_V2 if version_2 else FORMAT_VERSION)
 
     means = {}
     expert_stats: dict[str, dict[str, torch.Tensor]] = {}
@@ -510,7 +544,7 @@ def convert(
             print(f"[convert] quantize {key} [{n},{k}] Had{block}", flush=True)
             w = read(key)
             if packed_source is not None:
-                packed = packed_source.take(key, w)
+                packed = packed_source.take(key[: -len(".weight")], w)
             else:
                 packed = quantize_fn(w, seed=seed, device=device)
             prefix = key[: -len(".weight")]
@@ -550,8 +584,9 @@ def convert(
                 for proj in EXPERT_PROJECTIONS:
                     n, k = source.shape(proj)
                     w = source.read(read, expert, proj).contiguous()
-                    packed = quantize_fn(w, seed=seed, device=device)
                     prefix = f"{source.namespace}.{expert}.{proj}"
+                    packed = (packed_source.take(prefix, w) if packed_source is not None
+                              else quantize_fn(w, seed=seed, device=device))
                     for role, tensor in packed.items():
                         writer.add(f"{prefix}.{EXPERT_TENSOR_SUFFIXES[role]}", tensor)
                     if routing is not None:
@@ -591,7 +626,6 @@ def convert(
     weight_map_out, shard_names, total_bytes = writer.finish()
 
     unique_ks = sorted({int(shape[1]) for shape in quant_shapes.values()} | expert_ks)
-    version_2 = bool(moe_manifest) or stats["had64_linears"] > 0
     if version_2:
         for entry in manifest.values():
             entry["had_block"] = entry.pop("hadamard_block")
@@ -702,6 +736,8 @@ def convert(
         "expert_routing_calibration": expert_routing,
         "atomic_publish": "verified-staging-os.replace",
     }
+    if packed_source is not None:
+        report["packed_from"] = {"quantizer": packed_source.quantizer, "solver_modes": packed_source.solver_modes()}
     (dst / "hf_int4_g16_conversion_report.json").write_text(json.dumps(report, indent=2) + "\n")
     os.replace(dst, final_dst)
     print(f"[convert] done: {stats}, shards={len(shard_names)}, verified={verified}", flush=True)

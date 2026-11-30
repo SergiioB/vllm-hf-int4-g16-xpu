@@ -7,12 +7,20 @@ inside one model family.
         rows (files in seed-101 shuffled order, at most 2 chunks per file)
   every calibration row has zero 6-gram overlap with both eval sets (checked; a ValueError, never an assert)
 
+Chat eval (``--chat-prompts``): a second, standalone file for the ``ood_chat`` KL domain of ``quantize_gptq.py
+--chat-eval``.  It leaves the pinned corpus untouched (its digests stay valid).  Rows are 512 tokens of
+chat-templated conversations; each row starts at a conversation boundary, so the template's own start token sits at
+position 0.  A row that shares a 6-gram with the corpus's calibration rows is an error.  The prompts file is jsonl,
+one conversation per line: ``{"messages": [{"role", "content"}, ...]}`` or ``{"prompt": str, "response": str}``
+(``response`` optional).
+
 The code rows come from the interpreter's own standard library, so build the corpus with the same
 Python version every time (the pinned image has Python 3.12.3).  ``meta`` records the version and
 the SHA-256 of every row set.  WikiText-2 comes from the ``Salesforce/wikitext`` dataset, config
 ``wikitext-2-raw-v1``: ``--wt2-dir`` holds its ``train-*.parquet`` and ``test-*.parquet``.
 
     python3 build_gptq_corpus.py TOKENIZER_DIR corpus.pt --wt2-dir DIR
+    python3 build_gptq_corpus.py TOKENIZER_DIR chat_eval.pt --corpus corpus.pt --chat-prompts conversations.jsonl [--chat-rows 8]
 """
 import argparse
 import hashlib
@@ -41,6 +49,67 @@ def ngrams(rows, n=6):
 
 def overlaps(row, grams, n=6):
     return any(tuple(int(x) for x in row[i : i + n]) in grams for i in range(max(0, len(row) - n + 1)))
+
+
+def read_chat_prompts(path: str) -> list[list[dict]]:
+    """Conversations (message lists) from a jsonl file; any other line shape is a ValueError."""
+    conversations = []
+    for n, line in enumerate(Path(path).read_text(encoding="utf-8").splitlines(), 1):
+        if not line.strip():
+            continue
+        item = json.loads(line)
+        if isinstance(item.get("messages"), list):
+            messages = item["messages"]
+        elif isinstance(item.get("prompt"), str):
+            messages = [{"role": "user", "content": item["prompt"]}]
+            if isinstance(item.get("response"), str):
+                messages.append({"role": "assistant", "content": item["response"]})
+        else:
+            raise ValueError(f"{path}:{n}: need a 'messages' list or a 'prompt' string")
+        if not messages or any(not isinstance(m, dict) or not isinstance(m.get("role"), str)
+                               or not isinstance(m.get("content"), str) for m in messages):
+            raise ValueError(f"{path}:{n}: every message needs string 'role' and 'content'")
+        conversations.append(messages)
+    return conversations
+
+
+def build_chat_eval_rows(tok, conversations: list[list[dict]], n_rows: int, seq_len: int = SEQ_LEN) -> list[list[int]]:
+    """``n_rows`` rows of ``seq_len`` tokens of rendered conversations; each row starts at a conversation boundary."""
+    if not getattr(tok, "chat_template", None):
+        raise ValueError("the tokenizer has no chat_template; the chat eval domain needs one")
+    rows, cur = [], []
+    for messages in conversations:
+        text = tok.apply_chat_template(messages, tokenize=False)
+        cur += list(tok.encode(text, add_special_tokens=False))
+        if len(cur) >= seq_len:
+            rows.append(cur[:seq_len])
+            cur = []
+            if len(rows) == n_rows:
+                return rows
+    raise ValueError(f"the chat prompts give {len(rows)} rows of {seq_len} tokens, need {n_rows}; add conversations")
+
+
+def build_chat_eval(tok_dir: str, corpus_path: str, prompts: str, out_path: str, n_rows: int):
+    """Write the standalone chat eval file for ``corpus_path``'s calibration rows (see the module docstring)."""
+    from transformers import AutoTokenizer
+
+    if os.path.exists(out_path):
+        raise SystemExit(f"{out_path} exists; refusing to overwrite a pinned eval file")
+    tok = AutoTokenizer.from_pretrained(tok_dir)
+    corpus = torch.load(corpus_path, map_location="cpu", weights_only=True)
+    rows = build_chat_eval_rows(tok, read_chat_prompts(prompts), n_rows)
+    shared = ngrams(rows) & ngrams(corpus["cal_rows"])
+    if shared:
+        raise ValueError(f"the chat eval rows share {len(shared)} 6-grams with the calibration rows; change the prompts")
+    meta = {"tokenizer_dir": Path(tok_dir).name, "seq_len": SEQ_LEN, "n_rows": n_rows,
+            "ood_chat_eval_sha256": sha256_ids(rows),
+            "chat_template_sha256": hashlib.sha256(json.dumps(tok.chat_template, sort_keys=True).encode()).hexdigest(),
+            "prompts_file": Path(prompts).name, "cal_sha256": corpus["meta"]["cal_sha256"],
+            "cal_overlap_unique_6grams": 0}
+    tmp = out_path + ".tmp"
+    torch.save({"ood_chat_eval_rows": rows, "meta": meta}, tmp)
+    os.replace(tmp, out_path)
+    print(json.dumps(meta, indent=2))
 
 
 def find_parquet(wt2_dir: str, split: str) -> str:
@@ -144,9 +213,18 @@ def build(tok_dir: str, out_path: str, wt2_dir: str):
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("tokenizer_dir", help="folder with the model's tokenizer files")
-    ap.add_argument("out", help="corpus.pt to write; refuses to overwrite")
-    ap.add_argument("--wt2-dir", required=True, help="folder with the WikiText-2 raw train and test parquet files")
+    ap.add_argument("out", help="corpus.pt (or, with --chat-prompts, the chat eval file) to write; refuses to overwrite")
+    ap.add_argument("--wt2-dir", help="folder with the WikiText-2 raw train and test parquet files (corpus build)")
+    ap.add_argument("--chat-prompts", help="jsonl of conversations: write the standalone chat eval file instead")
+    ap.add_argument("--corpus", help="with --chat-prompts: the corpus.pt whose calibration rows the chat rows must avoid")
+    ap.add_argument("--chat-rows", type=int, default=8, help="with --chat-prompts: number of 512-token rows")
     args = ap.parse_args(argv)
+    if args.chat_prompts:
+        if not args.corpus:
+            ap.error("--chat-prompts needs --corpus")
+        return build_chat_eval(args.tokenizer_dir, args.corpus, args.chat_prompts, args.out, args.chat_rows)
+    if not args.wt2_dir:
+        ap.error("--wt2-dir is required to build a corpus")
     return build(args.tokenizer_dir, args.out, args.wt2_dir)
 
 

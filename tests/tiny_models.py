@@ -91,3 +91,140 @@ def write_rtn_as_packed(packed_dir: Path, tensors: dict[str, torch.Tensor], laye
             meta[prefix + ".had_block"] = str(had_block_for_k(tensors[prefix + ".weight"].shape[1]))
         save_file(out, str(packed_dir / f"layer_{layer:02d}.safetensors"), metadata=meta)
     return packed_dir
+
+
+# ---------------------------------------------------------------------------
+# Routed-MoE families (random weights, scaled like the dense Llama so that GPTQ has something to win)
+# ---------------------------------------------------------------------------
+MOE_EXPERTS, MOE_TOPK = 8, 3
+
+
+def _fan_in_init(model, seed: int, embed_std: float = 1.0) -> None:
+    """Weights ~ N(0, 1/K) for every matrix (experts too), embeddings ~ N(0, embed_std^2); norms, scalars and the
+    router scales stay at their identity."""
+    g = torch.Generator().manual_seed(seed)
+    with torch.no_grad():
+        for name, p in model.named_parameters():
+            if p.ndim >= 2:
+                std = embed_std if "embed" in name else 1.0 / p.shape[-1] ** 0.5
+                p.copy_(torch.randn(p.shape, generator=g) * std)
+
+
+def _moe_checkpoint(root: Path, config: dict, state: dict[str, torch.Tensor], head: torch.Tensor | None):
+    tensors = {k: v.detach().contiguous().to(torch.bfloat16) for k, v in state.items()}
+    if head is not None:
+        tensors["lm_head.weight"] = head.bfloat16()
+    return write_checkpoint(root, config, tensors), tensors
+
+
+# google/gemma-4-26B-A4B-it text_config with only the sizes shrunk.  Kept from the real file: the nested
+# per-layer-type ``rope_parameters`` (proportional global RoPE), GQA with fewer global KV heads, local and global
+# head dims that differ, ``attention_k_eq_v``, a dense MLP next to the experts, tied embeddings, ``dtype``.
+# Widths: H=256 (Had128), dense and expert intermediate 192 (Had64, like the real 2112 and 704), global
+# o_proj K=512.  ``final_logit_softcapping`` is 2.0 here (30.0 in the real model) so that the cap changes the
+# tiny model's logits.
+GEMMA4_TEXT = {
+    "attention_bias": False, "attention_dropout": 0.0, "attention_k_eq_v": True, "bos_token_id": 2,
+    "dtype": "bfloat16", "enable_moe_block": True, "eos_token_id": 1, "final_logit_softcapping": 2.0,
+    "global_head_dim": 128, "head_dim": 64, "hidden_activation": "gelu_pytorch_tanh", "hidden_size": 256,
+    "hidden_size_per_layer_input": 0, "initializer_range": 0.02, "intermediate_size": 192,
+    "layer_types": ["sliding_attention", "full_attention"], "max_position_embeddings": 262144,
+    "model_type": "gemma4_text", "moe_intermediate_size": 192, "num_attention_heads": 4, "num_experts": MOE_EXPERTS,
+    "num_global_key_value_heads": 2, "num_hidden_layers": 2, "num_key_value_heads": 2, "num_kv_shared_layers": 0,
+    "pad_token_id": 0, "rms_norm_eps": 1e-06,
+    "rope_parameters": {"full_attention": {"partial_rotary_factor": 0.25, "rope_theta": 1000000.0,
+                                           "rope_type": "proportional"},
+                        "sliding_attention": {"rope_theta": 10000.0, "rope_type": "default"}},
+    "sliding_window": 8, "tie_word_embeddings": True, "top_k_experts": MOE_TOPK, "use_bidirectional_attention": "vision",
+    "use_cache": True, "use_double_wide_mlp": False, "vocab_size": 96, "vocab_size_per_layer_input": 96,
+}
+
+
+def make_gemma4_moe(root: Path, seed: int = 5):
+    """A Gemma-4 text MoE as the real conditional-generation checkpoint stores it: nested ``text_config``, weights
+    under ``model.language_model.``, tied embeddings, fused routed experts next to a dense MLP, one sliding and
+    one full-attention layer (the full one has no ``v_proj``: ``attention_k_eq_v``).  See ``GEMMA4_TEXT``."""
+    from transformers import Gemma4TextConfig, Gemma4TextModel
+
+    torch.manual_seed(seed)
+    model = Gemma4TextModel(Gemma4TextConfig(**GEMMA4_TEXT))
+    _fan_in_init(model, seed, embed_std=0.05)
+    config = {"architectures": ["Gemma4ForConditionalGeneration"], "model_type": "gemma4", "text_config": GEMMA4_TEXT,
+              "tie_word_embeddings": True}
+    state = {"model.language_model." + k: v for k, v in model.state_dict().items()}
+    root, tensors = _moe_checkpoint(root, config, state, None)
+    return root, tensors, GEMMA4_TEXT
+
+
+def _explode_experts(tensors: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    """Fused ``<ns>.experts.gate_up_proj/down_proj`` -> per-expert ``<ns>.experts.<e>.<proj>.weight`` keys."""
+    out = {}
+    for key, value in tensors.items():
+        if key.endswith(".experts.gate_up_proj"):
+            base = key[: -len("gate_up_proj")]
+            inter = value.shape[1] // 2
+            for e in range(value.shape[0]):
+                out[f"{base}{e}.gate_proj.weight"] = value[e, :inter].clone()
+                out[f"{base}{e}.up_proj.weight"] = value[e, inter:].clone()
+        elif key.endswith(".experts.down_proj"):
+            base = key[: -len("down_proj")]
+            for e in range(value.shape[0]):
+                out[f"{base}{e}.down_proj.weight"] = value[e].clone()
+        else:
+            out[key] = value
+    return out
+
+
+def make_olmoe(root: Path, vocab: int = 96, seed: int = 6):
+    """An OLMoE (Had128 everywhere: H=256, expert intermediate 256), fused experts on disk, untied ``lm_head``."""
+    from transformers import OlmoeConfig, OlmoeModel
+
+    cfg = OlmoeConfig(
+        vocab_size=vocab, hidden_size=256, intermediate_size=256, num_hidden_layers=2, num_attention_heads=2,
+        num_key_value_heads=2, num_experts=MOE_EXPERTS, num_experts_per_tok=MOE_TOPK, max_position_embeddings=2048,
+        tie_word_embeddings=False)
+    torch.manual_seed(seed)
+    model = OlmoeModel(cfg)
+    _fan_in_init(model, seed)
+    state = {"model." + k: v for k, v in model.state_dict().items()}
+    head = torch.randn(vocab, 256, generator=torch.Generator().manual_seed(seed + 1)) * 0.2
+    root, tensors = _moe_checkpoint(root, {**cfg.to_dict(), "architectures": ["OlmoeForCausalLM"]}, state, head)
+    return root, tensors
+
+
+def make_qwen3_moe(root: Path, vocab: int = 96, seed: int = 7):
+    """A Qwen3-MoE (Had128) whose experts are stored one tensor per expert, as the public checkpoints are."""
+    from transformers import Qwen3MoeConfig, Qwen3MoeModel
+
+    cfg = Qwen3MoeConfig(
+        vocab_size=vocab, hidden_size=256, intermediate_size=256, moe_intermediate_size=256, num_hidden_layers=2,
+        num_attention_heads=2, num_key_value_heads=2, head_dim=128, num_experts=MOE_EXPERTS,
+        num_experts_per_tok=MOE_TOPK, decoder_sparse_step=1, mlp_only_layers=[], max_position_embeddings=2048,
+        tie_word_embeddings=False)
+    torch.manual_seed(seed)
+    model = Qwen3MoeModel(cfg)
+    _fan_in_init(model, seed)
+    state = _explode_experts({"model." + k: v for k, v in model.state_dict().items()})
+    head = torch.randn(vocab, 256, generator=torch.Generator().manual_seed(seed + 1)) * 0.2
+    root, tensors = _moe_checkpoint(root, {**cfg.to_dict(), "architectures": ["Qwen3MoeForCausalLM"]}, state, head)
+    return root, tensors
+
+
+def make_qwen35_moe(root: Path, seed: int = 8):
+    """A Qwen3.5-MoE text model (3 GDN layers + 1 full-attention layer, mrope): routed experts with Had64 ``down``
+    (intermediate 192), a shared expert (256, Had128 gate/up and down) that reads the flattened ``[B*S, H]``
+    tokens, router and ``shared_expert_gate`` outside the quantized set."""
+    from transformers import Qwen3_5MoeTextConfig, Qwen3_5MoeTextModel
+
+    text = {k: v for k, v in QWEN35_TEXT.items() if k != "intermediate_size"}
+    text.update({"model_type": "qwen3_5_moe_text", "num_experts": MOE_EXPERTS, "num_experts_per_tok": MOE_TOPK,
+                 "moe_intermediate_size": 192, "shared_expert_intermediate_size": 256})
+    torch.manual_seed(seed)
+    model = Qwen3_5MoeTextModel(Qwen3_5MoeTextConfig(**text))
+    _fan_in_init(model, seed)
+    config = {"architectures": ["Qwen3_5MoeForConditionalGeneration"], "model_type": "qwen3_5_moe", "text_config": text,
+              "tie_word_embeddings": False}
+    state = {"model.language_model." + k: v for k, v in model.state_dict().items()}
+    head = torch.randn(text["vocab_size"], text["hidden_size"], generator=torch.Generator().manual_seed(seed + 1)) * 0.2
+    root, tensors = _moe_checkpoint(root, config, state, head)
+    return root, tensors, text

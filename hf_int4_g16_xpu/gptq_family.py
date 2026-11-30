@@ -1,32 +1,45 @@
 """Full-H GPTQ ("v2") quantizer for HF-INT4-G16: BF16 checkpoint -> packed layer files + KL scoreboard.
 
-Sequential closed-loop full-Hessian uncentered GPTQ into ``hf_int4_g16/1``: 4-bit symmetric g16
-codes, a 4-bit per-group scale code, an fp32 ``d_row`` taken from RTN, sign flips and Had128.
+Sequential closed-loop full-Hessian uncentered GPTQ into ``hf_int4_g16/1`` (dense Had128 only) or
+``hf_int4_g16/2`` (any Had64 projection or routed experts): 4-bit symmetric g16 codes, a 4-bit per-group
+scale code, an fp32 ``d_row`` taken from RTN, sign flips and a Hadamard block per projection
+(128 when ``K % 128 == 0``, else 64; any other width is not quantized).
 Hessians come from the rotated inputs: each ``addmm_`` accumulates in FP32 on the device, and every
 8 micro-batches (8 x 8 x 511 = 32,704 tokens) plus once at the end the partial sum is added into an FP64
-host Hessian.  Damping depends on the projection group, the block size is 128.  The loop is sequential
+host Hessian.  Damping depends on the projection group, the GPTQ block size is 128.  The loop is sequential
 across layers (each layer is calibrated on the outputs of the already quantized layers before it); within
 one layer every group sees the inputs of the BF16 layer.  Supported decoder families: Qwen3.5 text (GDN
-hybrid) and Llama.  Every projection passes a stability guard against RTN (``GroupSolver``): a runaway GPTQ
-solution is retried with stronger damping and finally replaced by the RTN tensors; the outcome is recorded in
-``layer_logs[*]["stability"]`` and in the layer file metadata.
+hybrid), Llama, and the routed-MoE families Gemma-4 text (sliding/full attention, ``attention_k_eq_v``, dense
+MLP plus routed experts), OLMoE, Qwen3-MoE and Qwen3.5-MoE.  Every projection passes a stability guard against
+RTN (``GroupSolver``): a runaway GPTQ solution is retried with stronger damping and finally replaced by the RTN
+tensors; the outcome is recorded in ``layer_logs[*]["stability"]`` and in the layer file metadata.
+
+Routed experts (``gptq_moe``): each expert gets its own Hessians from the tokens routed to it (``gate``/``up``
+share ``H_in[e]``, ``down`` has ``H_down[e]``) and goes through the same guard.  An expert with fewer than
+``--min-expert-tokens`` routed tokens is written as RTN with solver mode ``rtn_cold_expert``.  Routers and
+every tensor matching ``--skip-patterns`` (default: the converter's) stay in BF16, as do projections whose
+width fits no Hadamard block.  ``--chat-eval FILE`` adds the ``ood_chat`` KL domain from a standalone file of
+chat-templated rows (``build_gptq_corpus.py --chat-prompts``); the pinned corpus is never modified.
 
 What it writes under ``--stage-dir``:
-  v2_gptq_layers/layer_NNN.safetensors  packed q_pack/u_pack/d_row per layer; the safetensors metadata
+  v2_gptq_layers/layer_NNN.safetensors  packed q_pack/u_pack/d_row per layer (experts: <ns>.<e>.<proj>.
+                                        qweight/scales/scale_super); the safetensors metadata
                                         carries {quantizer, had_seed, format_version, and per prefix
-                                        src_sha256, packed_sha256, had_block} so that
+                                        src_sha256, packed_sha256, had_block, solver_mode} so that
                                         ``convert_hf_int4_g16.py --packed-from`` can pair each source
                                         weight with its own solution (and refuse a changed weight, an
                                         edited packed tensor or a different Hadamard block)
-  v2_gptq_kl.json                       KL, PPL and top-1 agreement against BF16 for four arms
+  v2_gptq_kl.json                       KL, PPL and top-1 agreement against BF16 for four arms, per domain
                                         (BF16_reference, RTN_W4A16, V2_GPTQ_W4A16, V2_GPTQ_W4A8)
   v2_gptq_kl_pertoken.npz               per-token KL for every arm
-  v2_gptq_resume.pt                     resume file, written every four layers
+  v2_gptq_resume.pt                     resume file, written every four layers; pins the guard settings and,
+                                        for MoE or chat evaluation, the run settings
 
 The RTN control arm is computed in memory with this package's own ``quantize_pack_hf_int4``
 (same seed, no BiasCorr).  Build the corpus with ``build_gptq_corpus.py`` first.
 
     python3 quantize_gptq.py --bf16-dir DIR --stage-dir DIR --corpus corpus.pt [--device xpu:0]
+                             [--min-expert-tokens 64] [--chat-eval chat_eval.pt] [--skip-patterns ...]
 """
 import argparse
 import functools
@@ -47,17 +60,38 @@ import torch.nn.functional as F
 from safetensors import safe_open
 from safetensors.torch import save_file as save_safetensors
 
-from .converter import load_index
+from .calibration import KNOWN_LAYER_TYPES
+from . import gptq_corpus
+from .converter import (
+    DEFAULT_SKIP,
+    metadata_reader,
+    decoder_linear_eligibility,
+    dry_run_layer_mapping,
+    load_index,
+    should_skip,
+)
+from .experts_source import require_packable, scan_experts
 from .format import (
+    EXPERT_PROJECTIONS,
+    EXPERT_TENSOR_SUFFIXES,
     FORMAT_VERSION,
+    FORMAT_VERSION_V2,
     HAD_SEED,
     _q_u_from_logical,
     had_block_for_k,
-    make_had128,
+    make_hadamard,
     pack_native_words,
     quantize_pack_hf_int4,
     rotate_had_noperm,
     signs_for_k,
+)
+from .gptq_moe import (
+    COLD_EXPERT_MODE,
+    MIN_EXPERT_TOKENS,
+    ExpertHessians,
+    expert_hessian_gib,
+    is_experts_module,
+    w4a8_experts_forward,
 )
 from .tensor_manifest import packed_sha256, tensor_sha256
 
@@ -121,29 +155,35 @@ def sha256_ids(rows) -> str:
 
 
 @functools.lru_cache(maxsize=None)
-def _had128_f32(device: str) -> torch.Tensor:
-    return make_had128(device, torch.float32)
+def _had_f32(block: int, device: str) -> torch.Tensor:
+    return make_hadamard(block, device, torch.float32)
 
 
 def unrot_noperm_f32(Xr: torch.Tensor, signs: torch.Tensor) -> torch.Tensor:
-    return ((Xr.float().reshape(-1, 128) @ _had128_f32(str(Xr.device))).reshape(Xr.shape)) * signs.float()
+    """Inverse of ``rotate_had_noperm`` (the block matrix is symmetric and orthonormal, the signs are +-1)."""
+    block = had_block_for_k(Xr.shape[-1])
+    return ((Xr.float().reshape(-1, block) @ _had_f32(block, str(Xr.device))).reshape(Xr.shape)) * signs.float()
 
 
 def blk32_paired_ci_windowed(arr_a, arr_b, n_boot=10000, seed=20261125):
-    diff = (np.asarray(arr_a, dtype=np.float64) - np.asarray(arr_b, dtype=np.float64)).reshape(4, 511)
+    """Paired 32-token block bootstrap over ``n`` windows of 511 predicted tokens (n = len(arr) / 511)."""
+    n_win, rem = divmod(len(arr_a), SEQ_LEN - 1)
+    if rem or n_win < 1 or len(arr_b) != len(arr_a):
+        raise ValueError(f"per-token arrays of {len(arr_a)} and {len(arr_b)} are not whole windows of {SEQ_LEN - 1}")
+    diff = (np.asarray(arr_a, dtype=np.float64) - np.asarray(arr_b, dtype=np.float64)).reshape(n_win, SEQ_LEN - 1)
     point = float(diff.mean())
     lens = [32] * 15 + [31]
-    block_sums = np.zeros((4, 16), dtype=np.float64)
+    block_sums = np.zeros((n_win, 16), dtype=np.float64)
     pos = 0
     for bi, ln in enumerate(lens):
         block_sums[:, bi] = diff[:, pos : pos + ln].sum(axis=1)
         pos += ln
-    if pos != 511:
-        raise ValueError(f"bootstrap blocks cover {pos} positions, expected 511")
+    if pos != SEQ_LEN - 1:
+        raise ValueError(f"bootstrap blocks cover {pos} positions, expected {SEQ_LEN - 1}")
     rng = np.random.default_rng(seed)
-    idx = rng.integers(0, 16, size=(n_boot, 4, 16))
-    flat = block_sums.reshape(-1)[np.arange(4)[None, :, None] * 16 + idx]
-    boots = flat.sum(axis=2).mean(axis=1) / 511.0
+    idx = rng.integers(0, 16, size=(n_boot, n_win, 16))
+    flat = block_sums.reshape(-1)[np.arange(n_win)[None, :, None] * 16 + idx]
+    boots = flat.sum(axis=2).mean(axis=1) / float(SEQ_LEN - 1)
     lo, hi = np.percentile(boots, [2.5, 97.5])
     return {
         "delta_a_minus_b": round(point, 8),
@@ -439,9 +479,9 @@ def group_for_proj(pname: str) -> str:
         return "attn_in"
     if pname in ("linear_attn.out_proj", "self_attn.o_proj"):
         return "attn_out"
-    if pname in ("mlp.gate_proj", "mlp.up_proj"):
+    if pname in ("mlp.gate_proj", "mlp.up_proj", "mlp.shared_expert.gate_proj", "mlp.shared_expert.up_proj"):
         return "mlp_in"
-    if pname == "mlp.down_proj":
+    if pname in ("mlp.down_proj", "mlp.shared_expert.down_proj"):
         return "mlp_down"
     raise ValueError(f"Unknown projection {pname}")
 
@@ -466,16 +506,197 @@ def set_w4a8_forward(m: nn.Module, wi8_t: torch.Tensor, drow: torch.Tensor, sign
     m.forward = _fwd
 
 
+# model_type -> (config class, model class, mrope).  A nested ``text_config`` (conditional-generation checkpoint)
+# keeps its text weights under ``model.language_model.``, a flat causal-LM config under ``model.``.
+_ARCHS = {
+    "qwen3_5_text": ("Qwen3_5TextConfig", "Qwen3_5TextModel", True),
+    "qwen3_5_moe_text": ("Qwen3_5MoeTextConfig", "Qwen3_5MoeTextModel", True),
+    "gemma4_text": ("Gemma4TextConfig", "Gemma4TextModel", False),
+    "llama": ("LlamaConfig", "LlamaModel", False),
+    "olmoe": ("OlmoeConfig", "OlmoeModel", False),
+    "qwen3_moe": ("Qwen3MoeConfig", "Qwen3MoeModel", False),
+}
+
+
 def load_arch(cfg_raw: dict):
     """(config class, model class, text config dict, weight prefix, mrope) per supported family."""
+    import transformers
+
     text = cfg_raw.get("text_config")
-    if text is not None and text.get("model_type") == "qwen3_5_text":
-        from transformers import Qwen3_5TextConfig, Qwen3_5TextModel
-        return Qwen3_5TextConfig, Qwen3_5TextModel, text, "model.language_model.", True
-    if cfg_raw.get("model_type") == "llama":
-        from transformers import LlamaConfig, LlamaModel
-        return LlamaConfig, LlamaModel, cfg_raw, "model.", False
-    raise SystemExit(f"unsupported model_type {cfg_raw.get('model_type')!r}: add an adapter to load_arch()")
+    nested = isinstance(text, dict)
+    text = text if nested else cfg_raw
+    model_type = text.get("model_type")
+    if model_type not in _ARCHS:
+        raise SystemExit(f"unsupported model_type {model_type!r}: add an adapter to load_arch()")
+    cfg_name, model_name, mrope = _ARCHS[model_type]
+    if not (hasattr(transformers, cfg_name) and hasattr(transformers, model_name)):
+        raise SystemExit(f"model_type {model_type!r} needs transformers.{model_name}, which this transformers lacks")
+    return (getattr(transformers, cfg_name), getattr(transformers, model_name), text,
+            "model.language_model." if nested else "model.", mrope)
+
+
+@torch.no_grad()
+def solve_projection(w_src: torch.Tensor, w_dev: torch.Tensor, solver: "GroupSolver | None", signs: torch.Tensor,
+                     dev, label: str, rtn_mode: str | None = None) -> dict:
+    """One projection: the RTN control tensors, then the guarded GPTQ solution (or RTN when ``solver`` is None).
+
+    ``w_src`` is the source weight (the RTN input, any device and dtype), ``w_dev`` the weight the layer runs
+    with, on ``dev``.  ``solver=None`` writes the RTN tensors and labels them ``rtn_mode``.  Returns the packed
+    tensors, ``mode``/``diag``, the weight SQNR of the written tensors and the three decoded forms the closed
+    loop needs: ``deq`` (GPTQ, original basis, BF16), ``wi8_t`` (int8 ``[K, N]``) and ``rtn_deq``.
+    """
+    rp = quantize_pack_hf_int4(w_src, seed=HAD_SEED, device=dev)
+    wi8_r = unpack_hf_int4_fast(rp["q_pack"].to(dev), rp["u_pack"].to(dev))
+    q_rtn = wi8_r.float() * rp["d_row"].to(dev)[:, None]
+    rtn_deq = unrot_noperm_f32(q_rtn, signs).to(torch.bfloat16)
+    del wi8_r
+
+    w_rot = rotate_had_noperm(w_dev.detach().float(), signs)
+    if solver is None:
+        if rtn_mode is None:
+            raise ValueError(f"{label}: a projection without a solver needs an RTN mode label")
+        sq = _finite_or_none(weight_sqnr_db(w_rot, q_rtn), 3)
+        sol = {"q_rot": q_rtn, "q_pack": rp["q_pack"], "u_pack": rp["u_pack"], "d_row": rp["d_row"].to(dev),
+               "mode": rtn_mode,
+               "diag": {"solver_mode": rtn_mode, "rtn_w_sqnr_db": sq, "final_w_sqnr_db": sq,
+                        "final_loss_ratio_vs_rtn": 1.0, "attempts": []}}
+    else:
+        _, _, d_rtn = _q_u_from_logical(w_rot)
+        sol = solver.solve(w_rot, d_rtn, q_rtn, rp, label=label)
+    Q_rot, q_pack, u_pack, d_sel = sol["q_rot"], sol["q_pack"], sol["u_pack"], sol["d_row"]
+    del rp, q_rtn
+    wi8 = unpack_hf_int4_fast(q_pack.to(dev), u_pack.to(dev))
+    Q_rt = wi8.float() * d_sel[:, None]
+    rt_diff = float((Q_rot - Q_rt).abs().max().item())
+    if rt_diff != 0.0:
+        raise ValueError(f"{label} pack roundtrip diff {rt_diff}")
+    sqnr = round(10.0 * math.log10(
+        float(w_rot.pow(2).sum().item()) / max(float((w_rot - Q_rt).pow(2).sum().item()), 1e-30)), 3)
+    return {"q_pack": q_pack, "u_pack": u_pack, "d_row": d_sel, "mode": sol["mode"], "diag": sol["diag"],
+            "w_sqnr": sqnr, "deq": unrot_noperm_f32(Q_rt, signs).to(torch.bfloat16),
+            "wi8_t": wi8.t().contiguous(), "rtn_deq": rtn_deq}
+
+
+def record_packed(save: dict, meta: dict, prefix: str, names: dict, res: dict, src_sha: str, k: int) -> None:
+    """Add one solved projection to a layer file: tensors under ``names`` (role -> suffix) and its metadata."""
+    for role in ("q_pack", "u_pack", "d_row"):
+        value = res[role].detach().cpu().contiguous()
+        save[f"{prefix}.{names[role]}"] = value.float().contiguous() if role == "d_row" else value
+    meta[prefix + ".src_sha256"] = src_sha
+    meta[prefix + ".packed_sha256"] = packed_sha256(*(save[f"{prefix}.{names[r]}"] for r in ("q_pack", "u_pack", "d_row")))
+    meta[prefix + ".had_block"] = str(had_block_for_k(k))
+    meta[prefix + ".solver_mode"] = res["mode"]
+
+
+DENSE_NAMES = {"q_pack": "q_pack", "u_pack": "u_pack", "d_row": "d_row"}
+
+
+def solve_expert_bank(module, source, cap: ExpertHessians, fused_cpu: dict, min_tokens: int, signs_in, signs_down,
+                      dev, label: str, save: dict, meta: dict) -> tuple[dict, dict]:
+    """Solve every expert of one bank.  Returns ``(log summary, closed-loop arms)``.
+
+    An expert with fewer than ``min_tokens`` routed tokens is written as RTN (``COLD_EXPERT_MODE``); every other
+    expert goes through ``GroupSolver`` with the ``mlp_in`` damping for ``gate``/``up`` and ``mlp_down`` for
+    ``down``.  An expert's Hessians are dropped as soon as it is solved.
+    """
+    n_exp, inter = source.num_experts, source.intermediate_size
+    arms = {"gptq_gu": torch.empty_like(module.gate_up_proj.data), "gptq_dn": torch.empty_like(module.down_proj.data),
+            "rtn_gu": torch.empty_like(module.gate_up_proj.data), "rtn_dn": torch.empty_like(module.down_proj.data),
+            "tables": []}
+    modes: dict[str, int] = {}
+    nondefault: dict[str, dict] = {}
+    sqnrs, cold = [], []
+    for e in range(n_exp):
+        is_cold = cap.counts[e] < min_tokens
+        solver_in = solver_dn = None
+        if is_cold:
+            cold.append(e)
+            cap.drop(e)
+        else:
+            h_in, h_dn = cap.take(e)
+            solver_in = GroupSolver(h_in, DAMP_BY_GROUP["mlp_in"], dev)
+            solver_dn = GroupSolver(h_dn, DAMP_BY_GROUP["mlp_down"], dev)
+            del h_in, h_dn
+        gate_up_src = fused_cpu["gate_up_proj"][e]
+        jobs = {"gate_proj": (gate_up_src[:inter], module.gate_up_proj[e, :inter], solver_in, signs_in),
+                "up_proj": (gate_up_src[inter:], module.gate_up_proj[e, inter:], solver_in, signs_in),
+                "down_proj": (fused_cpu["down_proj"][e], module.down_proj[e], solver_dn, signs_down)}
+        table = {}
+        for proj, (w_src, w_dev, solver, signs) in jobs.items():
+            w_src = w_src.contiguous()
+            res = solve_projection(w_src, w_dev, solver, signs, dev, f"{label}.e{e}.{proj}", COLD_EXPERT_MODE)
+            prefix = f"{source.namespace}.{e}.{proj}"
+            record_packed(save, meta, prefix, EXPERT_TENSOR_SUFFIXES, res, tensor_sha256(w_src), w_dev.shape[1])
+            meta[prefix + ".routed_tokens"] = str(cap.counts[e])
+            if proj == "down_proj":
+                arms["gptq_dn"][e], arms["rtn_dn"][e] = res["deq"], res["rtn_deq"]
+            else:
+                rows = slice(0, inter) if proj == "gate_proj" else slice(inter, 2 * inter)
+                arms["gptq_gu"][e, rows], arms["rtn_gu"][e, rows] = res["deq"], res["rtn_deq"]
+            table[proj.removesuffix("_proj")] = (res["wi8_t"], res["d_row"])
+            modes[res["mode"]] = modes.get(res["mode"], 0) + 1
+            sqnrs.append(res["w_sqnr"])
+            if res["mode"] not in ("gptq_default", COLD_EXPERT_MODE):
+                nondefault[f"{e}.{proj}"] = res["diag"]
+            del res
+        arms["tables"].append(table)
+        for solver in (solver_in, solver_dn):
+            if solver is not None:
+                solver.close()
+        del solver_in, solver_dn, table
+    counts = cap.counts
+    summary = {"num_experts": n_exp, "min_expert_tokens": min_tokens, "routed_tokens_min": min(counts),
+               "routed_tokens_max": max(counts), "experts_without_tokens": sum(c == 0 for c in counts),
+               "cold_experts": cold, "solver_modes": modes, "w_sqnr_db_mean": round(float(np.mean(sqnrs)), 3),
+               "nondefault": nondefault}
+    return summary, arms
+
+
+def check_packed_coverage(layer_dir: Path, plan: dict, quant_sources: list) -> int:
+    """Raise ``ValueError`` unless the layer files hold exactly the projections the converter will quantize."""
+    expected = {k[: -len(".weight")] for k in plan["keys"]}
+    for src in quant_sources:
+        expected |= {f"{src.namespace}.{e}.{proj}" for e in range(src.num_experts) for proj in EXPERT_PROJECTIONS}
+    found: set[str] = set()
+    for path in sorted(layer_dir.glob("*.safetensors")):
+        with safe_open(str(path), framework="pt", device="cpu") as f:
+            found |= {k[: -len(".src_sha256")] for k in (f.metadata() or {}) if k.endswith(".src_sha256")}
+    if found != expected:
+        raise ValueError(f"layer files cover {len(found)} projections but the converter will quantize {len(expected)}; "
+                         f"missing {sorted(expected - found)[:4]}, unexpected {sorted(found - expected)[:4]}")
+    return len(found)
+
+
+def read_eval_rows(corpus: dict, meta: dict, chat_eval: str | None) -> tuple[dict[str, list], dict]:
+    """Eval rows by domain, checked against their digests: wt2 and code from the corpus, ood_chat from ``chat_eval``.
+
+    ``chat_eval`` is a ``torch.save`` file ``{"ood_chat_eval_rows": [[token ids] x n], "meta": {"ood_chat_eval_sha256":
+    ...}}`` (``build_gptq_corpus.py --chat-prompts``).  Its rows must share no 6-gram with the calibration rows;
+    that is recomputed here, not taken from the file.  Returns ``(rows by domain, chat file description)``.
+    """
+    names = {"wt2": "wt_eval", "code": "code_eval"}
+    rows = {"wt2": corpus["wt_eval_rows"], "code": corpus["code_eval_rows"]}
+    for dom, r in rows.items():
+        if sha256_ids(r) != meta[f"{names[dom]}_sha256"]:
+            raise ValueError(f"corpus {names[dom]} rows do not match meta {names[dom]}_sha256: tampered or mixed corpus file")
+    chat_info: dict = {}
+    if chat_eval is not None:
+        payload = torch.load(chat_eval, map_location="cpu", weights_only=True)
+        if "ood_chat_eval_rows" not in payload or "ood_chat_eval_sha256" not in payload.get("meta", {}):
+            raise ValueError(f"{chat_eval}: need ood_chat_eval_rows and meta.ood_chat_eval_sha256")
+        chat = payload["ood_chat_eval_rows"]
+        if sha256_ids(chat) != payload["meta"]["ood_chat_eval_sha256"]:
+            raise ValueError(f"{chat_eval}: rows do not match meta ood_chat_eval_sha256: tampered chat eval file")
+        shared = gptq_corpus.ngrams(chat) & gptq_corpus.ngrams(corpus["cal_rows"])
+        if shared:
+            raise ValueError(f"{chat_eval}: the chat eval rows share {len(shared)} 6-grams with the calibration rows")
+        rows["ood_chat"] = chat
+        chat_info = {"file": Path(chat_eval).name, "n_rows": len(chat), "ood_chat_eval_sha256": payload["meta"]["ood_chat_eval_sha256"],
+                     "chat_template_sha256": payload["meta"].get("chat_template_sha256")}
+    for dom, r in rows.items():
+        if not r or any(len(x) != SEQ_LEN for x in r):
+            raise ValueError(f"the {dom} eval set must be rows of {SEQ_LEN} tokens")
+    return rows, chat_info
 
 
 def parse_args(argv=None):
@@ -484,11 +705,19 @@ def parse_args(argv=None):
     ap.add_argument("--stage-dir", required=True, help="output folder (layer files, KL json, resume file)")
     ap.add_argument("--corpus", required=True, help="corpus.pt written by build_gptq_corpus.py")
     ap.add_argument("--device", default="xpu:0", help="xpu:0 for a real run, cpu for a tiny model")
+    ap.add_argument("--min-expert-tokens", type=int, default=MIN_EXPERT_TOKENS,
+                    help="a routed expert with fewer calibration tokens is written as RTN (rtn_cold_expert)")
+    ap.add_argument("--chat-eval", default=None, metavar="FILE",
+                    help="chat-templated eval rows (build_gptq_corpus.py --chat-prompts): also score KL on them (domain ood_chat)")
+    ap.add_argument("--skip-patterns", default=DEFAULT_SKIP,
+                    help="comma list; matching tensors stay BF16.  Must equal the converter's --skip-patterns")
     return ap.parse_args(argv)
 
 
 def main(argv=None):
     args = parse_args(argv)
+    if args.min_expert_tokens < 1:
+        raise ValueError(f"--min-expert-tokens must be at least 1, got {args.min_expert_tokens}")
     DEV = torch.device(args.device)
     BF16_DIR = args.bf16_dir
     STAGE_DIR = Path(args.stage_dir)
@@ -500,13 +729,12 @@ def main(argv=None):
     print(f"[INFO] V2 family GPTQ starting on {DEV} ({_device_name(DEV)})", flush=True)
     LAYER_OUT_DIR.mkdir(parents=True, exist_ok=True)
     corpus = torch.load(CORPUS_PT, map_location="cpu", weights_only=True)
-    wt_eval_rows = corpus["wt_eval_rows"]
-    code_eval_rows = corpus["code_eval_rows"]
     cal_rows = corpus["cal_rows"]
     meta = corpus["meta"]
-    for name, rows in (("wt_eval", wt_eval_rows), ("code_eval", code_eval_rows), ("cal", cal_rows)):
-        if sha256_ids(rows) != meta[f"{name}_sha256"]:
-            raise ValueError(f"corpus {name} rows do not match meta {name}_sha256: tampered or mixed corpus file")
+    eval_rows, chat_info = read_eval_rows(corpus, meta, args.chat_eval)
+    domains = list(eval_rows)
+    if sha256_ids(cal_rows) != meta["cal_sha256"]:
+        raise ValueError("corpus cal rows do not match meta cal_sha256: tampered or mixed corpus file")
     if meta["overlap_wt2_eval_6gram"] != 0 or meta["overlap_code_eval_6gram"] != 0:
         raise ValueError("corpus meta reports 6-gram overlap between calibration and evaluation text")
 
@@ -517,6 +745,32 @@ def main(argv=None):
     full_cfg._attn_implementation = "sdpa"
     num_layers = int(full_cfg.num_hidden_layers)
     layer_types = list(getattr(full_cfg, "layer_types", None) or ["full_attention"] * num_layers)
+    if len(layer_types) < num_layers or set(layer_types) - KNOWN_LAYER_TYPES:
+        raise ValueError(f"unsupported layer_types {sorted(set(layer_types) - KNOWN_LAYER_TYPES)}")
+    if getattr(full_cfg, "hidden_size_per_layer_input", 0):
+        raise ValueError("per-layer input embeddings are not supported")
+    if getattr(full_cfg, "num_kv_shared_layers", 0):
+        raise ValueError("layers that share another layer's KV states are not supported")
+
+    # What the converter will quantize: dense linears by eligibility, routed-expert banks unless opted out.
+    patterns = [p.strip() for p in args.skip_patterns.split(",") if p.strip()]
+    plan = dry_run_layer_mapping(BF16_DIR, args.skip_patterns)
+    format_version = FORMAT_VERSION_V2 if (plan["expert_namespaces"] or plan["had64_linears"]) else FORMAT_VERSION
+    _, meta_for, shard_handles = metadata_reader(Path(BF16_DIR), BF.wmap)
+    try:
+        all_sources = scan_experts(sorted(BF.wmap), meta_for, cfg_raw)
+        quant_sources = scan_experts(sorted(BF.wmap), meta_for, cfg_raw, skipped=lambda name: should_skip(name, patterns))
+        require_packable(quant_sources)
+    finally:
+        shard_handles.clear()
+    run_pins: dict = {}
+    if quant_sources:
+        run_pins["min_expert_tokens"] = int(args.min_expert_tokens)
+    if chat_info:
+        run_pins["eval_domains"], run_pins["chat_eval_sha256"] = domains, chat_info["ood_chat_eval_sha256"]
+    if args.skip_patterns != DEFAULT_SKIP:
+        run_pins["skip_patterns"] = args.skip_patterns
+    run_pins = run_pins or None
 
     tiny_cfg_dict = dict(text_cfg)
     tiny_cfg_dict["num_hidden_layers"] = 1
@@ -530,12 +784,21 @@ def main(argv=None):
     qmod = inspect.getmodule(Model)
     create_causal_mask = qmod.create_causal_mask
     create_recurrent_attention_mask = getattr(qmod, "create_recurrent_attention_mask", None)
+    create_sliding_mask = getattr(qmod, "create_sliding_window_causal_mask", None)
     rotary_emb = type(shell.rotary_emb)(config=full_cfg, device=DEV)
+    rope_by_layer_type = "layer_type" in inspect.signature(rotary_emb.forward).parameters  # Gemma: local/global RoPE
+    # Gemma-family embeddings are scaled by sqrt(H), rounded in the weight dtype.
+    embed_scale = getattr(getattr(shell, "embed_tokens", None), "scalar_embed_scale", None)
+    logit_cap = getattr(full_cfg, "final_logit_softcapping", None)
     norm_mod = type(shell.norm)(full_cfg.hidden_size, eps=full_cfg.rms_norm_eps)
     norm_mod.load_state_dict({"weight": BF.get(P + "norm.weight")})
     norm_mod = norm_mod.to(device=DEV, dtype=torch.bfloat16).eval()
     del shell
     head_key = P + "embed_tokens.weight" if getattr(full_cfg, "tie_word_embeddings", False) else "lm_head.weight"
+
+    def embed(ids: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+        out = F.embedding(ids, weight)
+        return out if embed_scale is None else out * torch.tensor(embed_scale, device=out.device).to(out.dtype)
 
     def make_ctx(B: int):
         dummy = torch.empty((B, SEQ_LEN, full_cfg.hidden_size), device=DEV, dtype=torch.bfloat16)
@@ -544,16 +807,27 @@ def main(argv=None):
             tp, pe = pos4[0], rotary_emb(dummy, pos4[1:])
         else:
             tp = torch.arange(SEQ_LEN, device=DEV).view(1, -1).expand(B, -1)
-            pe = rotary_emb(dummy, tp)
+            pe = ({lt: rotary_emb(dummy, tp, lt) for lt in sorted(set(layer_types))} if rope_by_layer_type
+                  else rotary_emb(dummy, tp))
         mk = {"config": full_cfg, "inputs_embeds": dummy, "attention_mask": None, "past_key_values": None, "position_ids": tp}
         masks = {"full_attention": create_causal_mask(**mk)}
         if create_recurrent_attention_mask is not None:
             masks["linear_attention"] = create_recurrent_attention_mask(**mk)
+        if "sliding_attention" in layer_types:
+            if create_sliding_mask is None:
+                raise ValueError("this model has sliding_attention layers but transformers has no sliding-window mask")
+            masks["sliding_attention"] = create_sliding_mask(**mk)
         del dummy
         return tp, pe, masks
 
-    ctx_eval = make_ctx(4)
-    ctx_mb = make_ctx(MB_SEQS)
+    ctx_cache = {}
+
+    def ctx_for(n_rows: int):
+        if n_rows not in ctx_cache:
+            ctx_cache[n_rows] = make_ctx(n_rows)
+        return ctx_cache[n_rows]
+
+    ctx_mb = ctx_for(MB_SEQS)
     sign_cache = {}
 
     def get_signs(k: int):
@@ -572,64 +846,98 @@ def main(argv=None):
         if ck.get("guard") != guard_config():
             raise ValueError(f"resume file was written with guard settings {ck.get('guard')!r} (None = before the "
                              f"stability guard), this run uses {guard_config()!r}; start a new stage dir")
+        if ck.get("run") != run_pins:
+            raise ValueError(f"resume file was written with run settings {ck.get('run')!r} (None = defaults), this run "
+                             f"uses {run_pins!r}; start a new stage dir")
         start_layer = int(ck["next_layer"])
         h_cal_cpu = ck["h_cal_cpu"]
-        bf16_states = {d: ck["bf16_states"][d].to(DEV) for d in ("wt2", "code")}
-        states = {a: {d: ck["states"][a][d].to(DEV) for d in ("wt2", "code")} for a in BODY_ARMS}
+        bf16_states = {d: ck["bf16_states"][d].to(DEV) for d in domains}
+        states = {a: {d: ck["states"][a][d].to(DEV) for d in domains} for a in BODY_ARMS}
         layer_logs = ck["layer_logs"]
         quantized_count = int(ck["quantized_count"])
+        quantized_expert_count = int(ck.get("quantized_expert_count", 0))
         del ck
         gc.collect()
     else:
         start_layer = 0
         with torch.no_grad():
             emb_w = BF.get(P + "embed_tokens.weight").to(device=DEV, dtype=torch.bfloat16)
-            wt_ids = torch.tensor(wt_eval_rows, dtype=torch.long, device=DEV)
-            cd_ids = torch.tensor(code_eval_rows, dtype=torch.long, device=DEV)
+            bf16_states = {d: embed(torch.tensor(eval_rows[d], dtype=torch.long, device=DEV), emb_w) for d in domains}
             cal_ids = torch.tensor(cal_rows, dtype=torch.long)
-            bf16_states = {"wt2": F.embedding(wt_ids, emb_w), "code": F.embedding(cd_ids, emb_w)}
-            states = {a: {"wt2": bf16_states["wt2"].clone(), "code": bf16_states["code"].clone()} for a in BODY_ARMS}
+            states = {a: {d: bf16_states[d].clone() for d in domains} for a in BODY_ARMS}
             h_cal_cpu = torch.empty((n_cal, SEQ_LEN, full_cfg.hidden_size), dtype=torch.bfloat16, device="cpu")
             for s0 in range(0, n_cal, 32):
                 s1 = min(s0 + 32, n_cal)
-                h_cal_cpu[s0:s1] = F.embedding(cal_ids[s0:s1].to(DEV), emb_w).cpu()
-            del emb_w, wt_ids, cd_ids, cal_ids
+                h_cal_cpu[s0:s1] = embed(cal_ids[s0:s1].to(DEV), emb_w).cpu()
+            del emb_w, cal_ids
             _empty_cache(DEV)
         layer_logs = {}
-        quantized_count = 0
+        quantized_count = quantized_expert_count = 0
 
+    peak_hessian_gib = max((expert_hessian_gib(s.num_experts, s.hidden_size, s.intermediate_size)
+                            for s in quant_sources), default=0.0)
     for lidx in range(start_layer, num_layers):
         tl0 = time.perf_counter()
         with torch.device("meta"):
             layer = LayerCls(full_cfg, lidx)
         layer = layer.to_empty(device="cpu")
         prefix = f"{P}layers.{lidx}."
-        sd = {pname: BF.get(prefix + pname) for pname in layer.state_dict().keys()}
+        layer_sources = {f"{s.namespace}.{name}": (s, name) for s in all_sources if s.namespace.startswith(prefix)
+                         for name in ("gate_up_proj", "down_proj")}
+
+        def read_src(key, index=None):
+            tensor = BF.get(key)
+            return tensor if index is None else tensor[index]
+
+        def load_state(pname):
+            key = prefix + pname
+            if key not in BF.wmap and key in layer_sources:  # fused or per-expert bank, whatever the disk layout
+                source, fused_name = layer_sources[key]
+                return source.read_fused(read_src, fused_name)
+            return BF.get(key)
+
+        sd = {pname: load_state(pname) for pname in layer.state_dict().keys()}
         layer.load_state_dict(sd, strict=True)
         layer = layer.to(device=DEV, dtype=torch.bfloat16).eval()
         ltype = layer_types[lidx]
-        linears = [(n, m) for n, m in layer.named_modules() if isinstance(m, nn.Linear)]
+        # Quantized linears: what the converter would pick (not a router, not opted out, K on the Hadamard grid).
+        linears = [(n, m) for n, m in layer.named_modules() if isinstance(m, nn.Linear)
+                   and decoder_linear_eligibility(f"{prefix}{n}.weight", tuple(m.weight.shape), sd[n + ".weight"].dtype,
+                                                  patterns)[0]]
         src_sha = {n: tensor_sha256(sd[n + ".weight"]) for n, _ in linears}
         src_cpu = {n: sd[n + ".weight"] for n, _ in linears}
+        banks = []
+        for source in quant_sources:
+            if not source.namespace.startswith(prefix):
+                continue
+            rel = source.namespace[len(prefix):]
+            module = layer.get_submodule(rel)
+            if not is_experts_module(module):
+                raise ValueError(f"{source.namespace}: the layer has no fused routed-experts module at {rel!r}")
+            fused_cpu = {name: sd[f"{rel}.{name}"] for name in ("gate_up_proj", "down_proj")}
+            banks.append((rel, module, source, fused_cpu))
         del sd
+        accepts_kv = "shared_kv_states" in inspect.signature(layer.forward).parameters
 
         def run_layer(h_in, ctx):
             tp, pe, masks = ctx
-            out = layer(h_in, position_embeddings=pe, attention_mask=masks[ltype], position_ids=tp, past_key_values=None, use_cache=False)
+            kwargs = {"position_embeddings": pe[ltype] if isinstance(pe, dict) else pe, "attention_mask": masks[ltype],
+                      "position_ids": tp, "past_key_values": None, "use_cache": False}
+            if accepts_kv:
+                kwargs["shared_kv_states"] = {}
+            out = layer(h_in, **kwargs)
             return out[0] if isinstance(out, tuple) else out
 
         # 1) BF16 reference eval stream
         with torch.no_grad():
-            for dom in ("wt2", "code"):
-                bf16_states[dom] = run_layer(bf16_states[dom], ctx_eval)
+            for dom in domains:
+                bf16_states[dom] = run_layer(bf16_states[dom], ctx_for(len(eval_rows[dom])))
 
         orig_fwd = {n: m.forward for n, m in linears}
         mods = dict(linears)
         group_to_projs = {}
         group_rep = {}
         for n, m in linears:
-            if m.in_features % 128:
-                raise ValueError(f"{prefix}{n}: K={m.in_features} is not Had128 (format /1 only here)")
             g = group_for_proj(n)
             group_to_projs.setdefault(g, []).append(n)
             group_rep.setdefault(g, n)
@@ -646,12 +954,22 @@ def main(argv=None):
         for g, rep_n in group_rep.items():
             def _mk_hook(gn, k):
                 def _h(_m, inp):
-                    x = inp[0].detach()[:, 1:, :].reshape(-1, k).float()
+                    x = inp[0].detach()
+                    if x.ndim == 2:  # a shared expert reads the flattened [B*S, K] tokens
+                        if x.shape[0] % SEQ_LEN:
+                            raise RuntimeError(f"a flattened input of {x.shape[0]} tokens is not a multiple of {SEQ_LEN}; "
+                                               "cannot exclude position zero")
+                        x = x.reshape(-1, SEQ_LEN, k)
+                    x = x[:, 1:, :].reshape(-1, k).float()
                     xr = rotate_had_noperm(x, get_signs(k))
                     H_gpu[gn].addmm_(xr.T, xr)
                     tok_cnt[gn] += int(xr.shape[0])
                 return _h
             hooks.append(mods[rep_n].register_forward_pre_hook(_mk_hook(g, mods[rep_n].in_features)))
+        caps = {}
+        for rel, module, source, _ in banks:
+            caps[rel] = ExpertHessians(module, SEQ_LEN, get_signs(source.hidden_size), get_signs(source.intermediate_size), DEV)
+            hooks.append(module.register_forward_pre_hook(caps[rel], with_kwargs=True))
 
         with torch.no_grad():
             for mb in range(1, n_cal // MB_SEQS + 1):
@@ -661,8 +979,13 @@ def main(argv=None):
                     for g in H_gpu:
                         H_cpu[g].add_(H_gpu[g].cpu().double())
                         H_gpu[g].zero_()
+                    for cap in caps.values():
+                        cap.flush()
         for g in H_gpu:
             H_cpu[g].add_(H_gpu[g].cpu().double())
+        for cap in caps.values():
+            cap.flush()
+            cap.release_device()
         for h in hooks:
             h.remove()
         del H_gpu, hooks
@@ -680,87 +1003,92 @@ def main(argv=None):
             with torch.no_grad():
                 for pname in group_to_projs[g]:
                     k = mods[pname].in_features
-                    signs = get_signs(k)
-                    rp = quantize_pack_hf_int4(src_cpu[pname], seed=HAD_SEED, device=DEV)
-                    wi8_r = unpack_hf_int4_fast(rp["q_pack"].to(DEV), rp["u_pack"].to(DEV))
-                    q_rtn = wi8_r.float() * rp["d_row"].to(DEV)[:, None]
-                    rtn_w_bf16[pname] = unrot_noperm_f32(q_rtn, signs).to(torch.bfloat16)
-                    del wi8_r
-
-                    w_rot = rotate_had_noperm(mods[pname].weight.detach().float(), signs)
-                    _, _, d_rtn = _q_u_from_logical(w_rot)
-                    sol = solver.solve(w_rot, d_rtn, q_rtn, rp, label=f"L{lidx}.{pname}")
-                    Q_rot, q_pack, u_pack, d_sel = sol["q_rot"], sol["q_pack"], sol["u_pack"], sol["d_row"]
-                    del rp, q_rtn
-                    wi8 = unpack_hf_int4_fast(q_pack.to(DEV), u_pack.to(DEV))
-                    Q_rt = wi8.float() * d_sel[:, None]
-                    rt_diff = float((Q_rot - Q_rt).abs().max().item())
-                    if rt_diff != 0.0:
-                        raise ValueError(f"L{lidx}.{pname} pack roundtrip diff {rt_diff}")
-                    layer_w_sqnr[pname] = round(10.0 * math.log10(
-                        float(w_rot.pow(2).sum().item()) / max(float((w_rot - Q_rt).pow(2).sum().item()), 1e-30)), 3)
-                    layer_stability[pname] = sol["diag"]
-
-                    gptq_w_bf16[pname] = unrot_noperm_f32(Q_rt, signs).to(torch.bfloat16)
-                    gptq_wi8_t[pname] = wi8.t().contiguous()
-                    gptq_drow[pname] = d_sel
-                    full_k = prefix + pname
-                    layer_save_tensors[full_k + ".q_pack"] = q_pack.cpu().contiguous()
-                    layer_save_tensors[full_k + ".u_pack"] = u_pack.cpu().contiguous()
-                    layer_save_tensors[full_k + ".d_row"] = d_sel.detach().cpu().float().contiguous()
-                    layer_meta[full_k + ".src_sha256"] = src_sha[pname]
-                    layer_meta[full_k + ".packed_sha256"] = packed_sha256(
-                        layer_save_tensors[full_k + ".q_pack"], layer_save_tensors[full_k + ".u_pack"],
-                        layer_save_tensors[full_k + ".d_row"])
-                    layer_meta[full_k + ".had_block"] = str(had_block_for_k(k))
-                    layer_meta[full_k + ".solver_mode"] = sol["mode"]
+                    res = solve_projection(src_cpu[pname], mods[pname].weight, solver, get_signs(k), DEV,
+                                           f"L{lidx}.{pname}")
+                    layer_w_sqnr[pname] = res["w_sqnr"]
+                    layer_stability[pname] = res["diag"]
+                    gptq_w_bf16[pname], rtn_w_bf16[pname] = res["deq"], res["rtn_deq"]
+                    gptq_wi8_t[pname], gptq_drow[pname] = res["wi8_t"], res["d_row"]
+                    record_packed(layer_save_tensors, layer_meta, prefix + pname, DENSE_NAMES, res, src_sha[pname], k)
                     quantized_count += 1
-                    del w_rot, Q_rot, Q_rt, wi8, sol
+                    del res
 
             solver.close()
             del solver, H_mean
             _empty_cache(DEV)
         del src_cpu
 
+        expert_logs, expert_arms = {}, {}
+        for rel, module, source, fused_cpu in banks:
+            cap = caps[rel]
+            print(f"[L{lidx}] experts {rel}: E={source.num_experts} routed tokens min/max "
+                  f"{min(cap.counts)}/{max(cap.counts)}, cold(<{args.min_expert_tokens})="
+                  f"{sum(c < args.min_expert_tokens for c in cap.counts)}", flush=True)
+            with torch.no_grad():
+                expert_logs[rel], expert_arms[rel] = solve_expert_bank(
+                    module, source, cap, fused_cpu, args.min_expert_tokens, get_signs(source.hidden_size),
+                    get_signs(source.intermediate_size), DEV, f"L{lidx}.{rel}", layer_save_tensors, layer_meta)
+            quantized_expert_count += source.num_experts * len(EXPERT_PROJECTIONS)
+        del caps
+
         st_path = LAYER_OUT_DIR / f"layer_{lidx:03d}.safetensors"
         st_tmp = LAYER_OUT_DIR / f"layer_{lidx:03d}.safetensors.tmp"
         save_safetensors(layer_save_tensors, str(st_tmp),
                          metadata={"quantizer": QUANTIZER, "had_seed": str(HAD_SEED),
-                                   "format_version": FORMAT_VERSION, **layer_meta})
+                                   "format_version": format_version, **layer_meta})
         os.replace(st_tmp, st_path)
         del layer_save_tensors
 
         # 4) Closed-loop update of h_cal_cpu through the quantized (W4A16) layer, then the eval arms
+        orig_experts = {rel: (module.forward, module.gate_up_proj.data, module.down_proj.data)
+                        for rel, module, _, _ in banks}
+
+        def use_expert_weights(arm: str):
+            for rel, module, _, _ in banks:
+                module.forward = orig_experts[rel][0]
+                module.gate_up_proj.data = expert_arms[rel][f"{arm}_gu"]
+                module.down_proj.data = expert_arms[rel][f"{arm}_dn"]
+
         with torch.no_grad():
             for n, m in linears:
                 set_w4a16_forward(m, gptq_w_bf16[n], None)
+            use_expert_weights("gptq")
             for s0 in range(0, n_cal, MB_SEQS):
                 s1 = s0 + MB_SEQS
                 hb = run_layer(h_cal_cpu[s0:s1].to(DEV), ctx_mb)
                 h_cal_cpu[s0:s1] = hb.cpu()
                 del hb
-            for dom in ("wt2", "code"):
-                states["V2_GPTQ_W4A16"][dom] = run_layer(states["V2_GPTQ_W4A16"][dom], ctx_eval)
+            for dom in domains:
+                states["V2_GPTQ_W4A16"][dom] = run_layer(states["V2_GPTQ_W4A16"][dom], ctx_for(len(eval_rows[dom])))
             for n, m in linears:
                 set_w4a8_forward(m, gptq_wi8_t[n], gptq_drow[n], get_signs(m.in_features), None)
-            for dom in ("wt2", "code"):
-                states["V2_GPTQ_W4A8"][dom] = run_layer(states["V2_GPTQ_W4A8"][dom], ctx_eval)
+            for rel, module, source, _ in banks:
+                module.forward = w4a8_experts_forward(module, expert_arms[rel]["tables"], get_signs(source.hidden_size),
+                                                      get_signs(source.intermediate_size), live_w4a8_gemm)
+            for dom in domains:
+                states["V2_GPTQ_W4A8"][dom] = run_layer(states["V2_GPTQ_W4A8"][dom], ctx_for(len(eval_rows[dom])))
             for n, m in linears:
                 set_w4a16_forward(m, rtn_w_bf16[n], None)
-            for dom in ("wt2", "code"):
-                states["RTN_W4A16"][dom] = run_layer(states["RTN_W4A16"][dom], ctx_eval)
+            use_expert_weights("rtn")
+            for dom in domains:
+                states["RTN_W4A16"][dom] = run_layer(states["RTN_W4A16"][dom], ctx_for(len(eval_rows[dom])))
             for n, m in linears:
                 m.forward = orig_fwd[n]
-            del gptq_w_bf16, gptq_wi8_t, gptq_drow, rtn_w_bf16
+            for rel, module, _, _ in banks:
+                module.forward, module.gate_up_proj.data, module.down_proj.data = orig_experts[rel]
+            del gptq_w_bf16, gptq_wi8_t, gptq_drow, rtn_w_bf16, expert_arms, orig_experts
 
         dt = round(time.perf_counter() - tl0, 2)
         layer_logs[f"L{lidx:03d}"] = {"wall_s": dt, "type": ltype, "n_linears": len(linears), "w_sqnr_db": layer_w_sqnr,
                                        "stability": layer_stability}
+        if expert_logs:
+            layer_logs[f"L{lidx:03d}"]["experts"] = expert_logs
+        cold_note = f" cold_experts={sum(len(b['cold_experts']) for b in expert_logs.values())}" if expert_logs else ""
         print(f"[L{lidx+1:02d}/{num_layers}] {dt:6.1f}s ({ltype:16s}) down_wSQNR={layer_w_sqnr.get('mlp.down_proj', float('nan')):5.2f} "
-              f"guard_nondefault={sum(v['solver_mode'] != 'gptq_default' for v in layer_stability.values())} "
+              f"guard_nondefault={sum(v['solver_mode'] != 'gptq_default' for v in layer_stability.values())}{cold_note} "
               f"RSS={peak_rss_gib():5.2f}GiB elapsed={time.perf_counter()-t0_all:7.1f}s", flush=True)
 
-        del layer, linears, orig_fwd, mods, H_cpu
+        del layer, linears, orig_fwd, mods, H_cpu, banks
         gc.collect()
         _empty_cache(DEV)
 
@@ -770,58 +1098,70 @@ def main(argv=None):
                 "next_layer": lidx + 1,
                 "cal_sha256": meta["cal_sha256"],
                 "guard": guard_config(),
+                "run": run_pins,
                 "h_cal_cpu": h_cal_cpu,
-                "bf16_states": {d: bf16_states[d].cpu() for d in ("wt2", "code")},
-                "states": {a: {d: states[a][d].cpu() for d in ("wt2", "code")} for a in BODY_ARMS},
+                "bf16_states": {d: bf16_states[d].cpu() for d in domains},
+                "states": {a: {d: states[a][d].cpu() for d in domains} for a in BODY_ARMS},
                 "layer_logs": layer_logs,
                 "quantized_count": quantized_count,
+                "quantized_expert_count": quantized_expert_count,
             }, tmp_ck)
             os.replace(tmp_ck, RESUME_PT)
 
     expected = sum(v["n_linears"] for v in layer_logs.values())
-    if len(layer_logs) != num_layers or quantized_count != expected:
-        raise ValueError(f"layer count {len(layer_logs)} (want {num_layers}) or module count "
-                         f"{quantized_count} (want {expected}) is wrong")
+    expected_experts = sum(b["num_experts"] * len(EXPERT_PROJECTIONS)
+                           for v in layer_logs.values() for b in v.get("experts", {}).values())
+    if (len(layer_logs) != num_layers or quantized_count != expected or quantized_expert_count != expected_experts):
+        raise ValueError(f"layer count {len(layer_logs)} (want {num_layers}), module count {quantized_count} "
+                         f"(want {expected}) or expert matrix count {quantized_expert_count} (want {expected_experts}) is wrong")
+    covered = check_packed_coverage(LAYER_OUT_DIR, plan, quant_sources)
     solver_mode_counts: dict[str, int] = {}
     for lg in layer_logs.values():
         for st in lg["stability"].values():
             solver_mode_counts[st["solver_mode"]] = solver_mode_counts.get(st["solver_mode"], 0) + 1
+        for bank in lg.get("experts", {}).values():
+            for mode, n in bank["solver_modes"].items():
+                solver_mode_counts[mode] = solver_mode_counts.get(mode, 0) + n
     del h_cal_cpu
     gc.collect()
 
-    # Final true-causal WT2 & Code KL vs BF16, PPL, top-1 agreement, paired 32-token block bootstrap
-    print("\n=== FINAL 2x2044-token true-causal KL evaluation ===", flush=True)
+    # Final true-causal KL vs BF16 per domain, PPL, top-1 agreement, paired 32-token block bootstrap
+    print(f"\n=== FINAL true-causal KL evaluation: " + ", ".join(
+        f"{dom} {len(eval_rows[dom])}x{SEQ_LEN - 1} tokens" for dom in domains) + " ===", flush=True)
     lm_head_w = BF.get(head_key).to(device=DEV, dtype=torch.bfloat16)
-    ref_norm = {dom: norm_mod(bf16_states[dom]).cpu() for dom in ("wt2", "code")}
-    targets = {
-        "wt2": torch.tensor([t for ch in wt_eval_rows for t in ch[1:]], dtype=torch.long, device=DEV),
-        "code": torch.tensor([t for ch in code_eval_rows for t in ch[1:]], dtype=torch.long, device=DEV),
-    }
-    NTOK = 2044
-    kl_arr = {dom: {a: np.zeros(NTOK, dtype=np.float64) for a in ARMS} for dom in ("wt2", "code")}
-    nll_arr = {dom: {a: np.zeros(NTOK, dtype=np.float64) for a in ARMS} for dom in ("wt2", "code")}
-    top_arr = {dom: {a: np.zeros(NTOK, dtype=np.float64) for a in ARMS} for dom in ("wt2", "code")}
+
+    def head_logits(h: torch.Tensor) -> torch.Tensor:
+        z = F.linear(h, lm_head_w).float()
+        return z if logit_cap is None else torch.tanh(z / logit_cap) * logit_cap
+
+    ref_norm = {dom: norm_mod(bf16_states[dom]).cpu() for dom in domains}
+    targets = {dom: torch.tensor([t for ch in eval_rows[dom] for t in ch[1:]], dtype=torch.long, device=DEV)
+               for dom in domains}
+    ntok = {dom: len(eval_rows[dom]) * (SEQ_LEN - 1) for dom in domains}  # 2044 for the 4-row wt2 and code sets
+    kl_arr = {dom: {a: np.zeros(ntok[dom], dtype=np.float64) for a in ARMS} for dom in domains}
+    nll_arr = {dom: {a: np.zeros(ntok[dom], dtype=np.float64) for a in ARMS} for dom in domains}
+    top_arr = {dom: {a: np.zeros(ntok[dom], dtype=np.float64) for a in ARMS} for dom in domains}
 
     with torch.no_grad():
-        body_norm = {a: {dom: norm_mod(states[a][dom]) for dom in ("wt2", "code")} for a in BODY_ARMS}
-        for dom in ("wt2", "code"):
+        body_norm = {a: {dom: norm_mod(states[a][dom]) for dom in domains} for a in BODY_ARMS}
+        for dom in domains:
             hb = ref_norm[dom].to(DEV)[:, :-1, :].reshape(-1, full_cfg.hidden_size)
             tgt = targets[dom]
             hidden_flat = {"BF16_reference": hb}
             for a in BODY_ARMS:
                 hidden_flat[a] = body_norm[a][dom][:, :-1, :].reshape(-1, full_cfg.hidden_size)
             bs = 64
-            for i0 in range(0, NTOK, bs):
-                i1 = min(i0 + bs, NTOK)
+            for i0 in range(0, ntok[dom], bs):
+                i1 = min(i0 + bs, ntok[dom])
                 idx = torch.arange(i1 - i0, device=DEV)
-                ref_logits = F.linear(hb[i0:i1], lm_head_w).float()
+                ref_logits = head_logits(hb[i0:i1])
                 ref_logp = F.log_softmax(ref_logits, dim=-1)
                 ref_p = ref_logp.exp()
                 ref_top1 = ref_logits.argmax(dim=-1)
                 nll_arr[dom]["BF16_reference"][i0:i1] = (-ref_logp[idx, tgt[i0:i1]]).cpu().numpy()
                 top_arr[dom]["BF16_reference"][i0:i1] = 1.0
                 for a in BODY_ARMS:
-                    logits = F.linear(hidden_flat[a][i0:i1], lm_head_w).float()
+                    logits = head_logits(hidden_flat[a][i0:i1])
                     logp = F.log_softmax(logits, dim=-1)
                     kl_arr[dom][a][i0:i1] = (ref_p * (ref_logp - logp)).sum(dim=-1).cpu().numpy()
                     nll_arr[dom][a][i0:i1] = (-logp[idx, tgt[i0:i1]]).cpu().numpy()
@@ -832,24 +1172,33 @@ def main(argv=None):
         "nll": round(float(nll_arr[dom][a].mean()), 8),
         "ppl": round(float(math.exp(nll_arr[dom][a].mean())), 5),
         "top1_agreement": round(float(top_arr[dom][a].mean()), 6),
-    } for dom in ("wt2", "code")} for a in ARMS}
+    } for dom in domains} for a in ARMS}
     comparisons = [("V2_GPTQ_W4A16", "RTN_W4A16"), ("V2_GPTQ_W4A8", "RTN_W4A16"), ("V2_GPTQ_W4A8", "V2_GPTQ_W4A16")]
-    paired = {f"{a}_minus_{b}": {dom: blk32_paired_ci_windowed(kl_arr[dom][a], kl_arr[dom][b]) for dom in ("wt2", "code")}
+    paired = {f"{a}_minus_{b}": {dom: blk32_paired_ci_windowed(kl_arr[dom][a], kl_arr[dom][b]) for dom in domains}
               for a, b in comparisons}
+    moe_meta = {}
+    if quant_sources:
+        moe_meta = {"quantized_expert_matrices": quantized_expert_count, "min_expert_tokens": args.min_expert_tokens,
+                    "expert_hessian_fp64_gib_per_layer_max": round(peak_hessian_gib, 3)}
     out = {
-        "experiment": "V2 family run: sequential closed-loop Full-H uncentered GPTQ into hf_int4_g16/1",
+        "experiment": f"V2 family run: sequential closed-loop Full-H uncentered GPTQ into {format_version}",
         "meta": {
             "bf16_dir": Path(BF16_DIR).name,
             "architectures": cfg_raw.get("architectures"),
             "num_layers": num_layers,
             "device_name": _device_name(DEV),
-            "format_version": "hf_int4_g16/1 (xe2_dpas_native_v1)",
+            "format_version": f"{format_version} (xe2_dpas_native_v1)",
             "quantizer": QUANTIZER,
             "quantized_modules_count": quantized_count,
+            "packed_projections_in_layer_files": covered,
             "damp_by_group": DAMP_BY_GROUP,
+            "eval_domains": domains,
+            "skip_patterns": args.skip_patterns,
             "stability_guard": {"sqnr_margin_db": GUARD_SQNR_MARGIN_DB, "diag_damp_ladder": list(GUARD_DIAG_DAMP),
                                 "iso_damp_ladder": list(GUARD_ISO_DAMP), "diag_floor": GUARD_DIAG_FLOOR,
                                 "solver_modes": solver_mode_counts},
+            **moe_meta,
+            **({"chat_eval": chat_info} if chat_info else {}),
             "corpus": meta,
             "peak_rss_gib": round(peak_rss_gib(), 3),
             "elapsed_sec": round(time.perf_counter() - t0_all, 2),
@@ -863,13 +1212,14 @@ def main(argv=None):
         json.dump(out, f, indent=2, allow_nan=False)
     os.replace(tmp, OUT_JSON)
     np.savez_compressed(STAGE_DIR / "v2_gptq_kl_pertoken.npz",
-                        **{f"{dom}__{a}": kl_arr[dom][a] for dom in ("wt2", "code") for a in ARMS})
+                        **{f"{dom}__{a}": kl_arr[dom][a] for dom in domains for a in ARMS})
 
     print("\n=== V2 FAMILY CAUSAL SCOREBOARD ===", flush=True)
     for a in ARMS:
         r = results[a]
-        print(f"  {a:16s} | WT2 KL={r['wt2']['kl']:.6f} PPL={r['wt2']['ppl']:7.3f} T1={r['wt2']['top1_agreement']*100:5.2f}% "
-              f"| CODE KL={r['code']['kl']:.6f} PPL={r['code']['ppl']:7.3f} T1={r['code']['top1_agreement']*100:5.2f}%", flush=True)
+        print(f"  {a:16s} | " + " | ".join(
+            f"{dom.upper()} KL={r[dom]['kl']:.6f} PPL={r[dom]['ppl']:7.3f} T1={r[dom]['top1_agreement']*100:5.2f}%"
+            for dom in domains), flush=True)
     BF.close()
     print(f"[DONE] finished in {time.perf_counter()-t0_all:.1f}s -> {OUT_JSON}", flush=True)
 
