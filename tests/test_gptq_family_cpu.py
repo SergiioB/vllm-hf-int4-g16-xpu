@@ -115,6 +115,7 @@ def test_tiny_llama_scoreboard_is_pinned(tmp_path):
     want = {"BF16_reference": (0.0, 0.0), "RTN_W4A16": (0.03988847, 0.03841171),
             "V2_GPTQ_W4A16": (0.01070507, 0.010756), "V2_GPTQ_W4A8": (0.01112157, 0.01117251)}
     assert got["BF16_reference"] == (0.0, 0.0)
+    assert res["meta"]["stability_guard"]["solver_modes"] == {"gptq_default": 14}  # no silent escalation
     for arm in ARMS[1:]:
         assert got[arm] == pytest.approx(want[arm], rel=0.02), arm
 
@@ -127,6 +128,38 @@ def test_resume_file_loads_and_gives_the_same_scoreboard(tmp_path):
     _, second = quantize(src, tmp_path / "stage", corpus)  # the resume file says all layers are done
     assert first["results"] == second["results"]
     assert before == {f.name: f.read_bytes() for f in layers.glob("*.safetensors")}
+
+
+def _tamper_resume(stage, edit):
+    path = stage / "v2_gptq_resume.pt"
+    ck = torch.load(path, map_location="cpu", weights_only=True)
+    edit(ck)
+    torch.save(ck, path)
+
+
+@pytest.mark.parametrize("edit", [
+    pytest.param(lambda ck: ck.pop("guard"), id="written-before-the-guard"),
+    pytest.param(lambda ck: ck["guard"].update(guard_sqnr_margin_db=99.0), id="margin-differs"),
+    pytest.param(lambda ck: ck["guard"].update(guard_diag_damps=[0.5]), id="diag-ladder-differs"),
+    pytest.param(lambda ck: ck["guard"].update(guard_iso_damps=[]), id="iso-ladder-differs"),
+    pytest.param(lambda ck: ck["guard"].pop("guard_iso_damps"), id="key-missing"),
+])
+def test_resume_refuses_missing_or_different_guard_settings(tmp_path, edit):
+    src, _ = make_llama(tmp_path / "bf16")
+    corpus = random_corpus(tmp_path / "corpus.pt", 96)
+    layers, _ = quantize(src, tmp_path / "stage", corpus)
+    before = {f.name: f.read_bytes() for f in layers.glob("*.safetensors")}
+    _tamper_resume(tmp_path / "stage", edit)
+    with pytest.raises(ValueError, match="guard settings"):
+        quantize(src, tmp_path / "stage", corpus)
+    assert before == {f.name: f.read_bytes() for f in layers.glob("*.safetensors")}
+
+
+def test_resume_file_records_the_guard_settings(tmp_path):
+    src, _ = make_llama(tmp_path / "bf16")
+    quantize(src, tmp_path / "stage", random_corpus(tmp_path / "corpus.pt", 96))
+    ck = torch.load(tmp_path / "stage" / "v2_gptq_resume.pt", map_location="cpu", weights_only=True)
+    assert ck["guard"] == gptq_family.guard_config()
 
 
 def test_quantize_refuses_a_corpus_whose_digest_does_not_match(tmp_path):

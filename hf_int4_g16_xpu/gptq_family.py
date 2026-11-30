@@ -86,6 +86,13 @@ GUARD_ISO_DAMP = (1.0, 3.0, 10.0)  # isotropic damping: diag(H) += damp * mean(d
 GUARD_DIAG_FLOOR = 1e-6  # x mean(diag(H)), added with the per-channel damping
 GUARD_LOSS_STRIP = 1024  # rows per strip when evaluating tr(D H D^T)
 
+
+def guard_config() -> dict:
+    """The guard settings that decide which bytes a layer gets; stored in the resume file and checked on resume."""
+    return {"guard_sqnr_margin_db": float(GUARD_SQNR_MARGIN_DB),
+            "guard_diag_damps": [float(d) for d in GUARD_DIAG_DAMP],
+            "guard_iso_damps": [float(a) for a in GUARD_ISO_DAMP]}
+
 ARMS = ["BF16_reference", "RTN_W4A16", "V2_GPTQ_W4A16", "V2_GPTQ_W4A8"]
 BODY_ARMS = [a for a in ARMS if a != "BF16_reference"]
 
@@ -315,7 +322,7 @@ class GroupSolver:
 
     Plain GPTQ rounds each column under fixed RTN row scales and feeds the rounding error forward through the
     inverse Hessian.  When ``H`` is ill conditioned, clipping at +-128 row scales feeds back and the weights
-    run away (Nanbeige4.3-33B layer 19 down_proj: wSQNR -11.5 dB against +21.5 dB for RTN).  Every projection
+    run away (Nanbeige4.3-33B layer 19 down_proj: wSQNR -11.5 dB against 22.1 dB for RTN).  Every projection
     is therefore judged against RTN on the exact undamped Hessian loss and on weight SQNR.
 
     ``solve`` tries the group's default damping first; when it passes, its bytes are exactly those of the
@@ -323,7 +330,12 @@ class GroupSolver:
     passing candidate, and returns the RTN tensors if none passes.
 
     Host memory: ``H_mean`` (FP64, CPU) stays alive until ``close()``, which is no more than the peak of the
-    Cholesky that already ran on a clone of it.  The FP32 device copy is filled in row chunks.
+    Cholesky that already ran on a clone of it.  The FP32 device copy is cast on the host in row chunks, so no
+    FP64 tensor ever reaches the device.
+
+    Device memory: ``H_dev`` is FP32 ``K * K * 4`` bytes for the group's lifetime (1.94 GiB at K=22016), on top
+    of the default Cholesky factor ``U``.  The first escalation adds one cached ``U`` of the same size, which
+    stays alive until ``close()`` even when later projections of the group pass on the default damping.
     """
 
     def __init__(self, H_mean: torch.Tensor, damp: float, device, log=None):
@@ -337,7 +349,7 @@ class GroupSolver:
         k = H_mean.shape[0]
         self.H_dev = torch.empty((k, k), device=self.dev, dtype=torch.float32)
         for r0 in range(0, k, GUARD_LOSS_STRIP):
-            self.H_dev[r0:r0 + GUARD_LOSS_STRIP] = H_mean[r0:r0 + GUARD_LOSS_STRIP].to(self.dev).float()
+            self.H_dev[r0:r0 + GUARD_LOSS_STRIP] = H_mean[r0:r0 + GUARD_LOSS_STRIP].float().to(self.dev)
         self._esc = None  # (mode, U, dead) of the last escalated candidate, shared by the group's projections
 
     def close(self) -> None:
@@ -557,6 +569,9 @@ def main(argv=None):
         ck = torch.load(RESUME_PT, map_location="cpu", weights_only=True)
         if ck["cal_sha256"] != meta["cal_sha256"]:
             raise ValueError("resume file belongs to another corpus")
+        if ck.get("guard") != guard_config():
+            raise ValueError(f"resume file was written with guard settings {ck.get('guard')!r} (None = before the "
+                             f"stability guard), this run uses {guard_config()!r}; start a new stage dir")
         start_layer = int(ck["next_layer"])
         h_cal_cpu = ck["h_cal_cpu"]
         bf16_states = {d: ck["bf16_states"][d].to(DEV) for d in ("wt2", "code")}
@@ -754,6 +769,7 @@ def main(argv=None):
             torch.save({
                 "next_layer": lidx + 1,
                 "cal_sha256": meta["cal_sha256"],
+                "guard": guard_config(),
                 "h_cal_cpu": h_cal_cpu,
                 "bf16_states": {d: bf16_states[d].cpu() for d in ("wt2", "code")},
                 "states": {a: {d: states[a][d].cpu() for d in ("wt2", "code")} for a in BODY_ARMS},
@@ -768,7 +784,7 @@ def main(argv=None):
                          f"{quantized_count} (want {expected}) is wrong")
     solver_mode_counts: dict[str, int] = {}
     for lg in layer_logs.values():
-        for st in lg.get("stability", {}).values():
+        for st in lg["stability"].values():
             solver_mode_counts[st["solver_mode"]] = solver_mode_counts.get(st["solver_mode"], 0) + 1
     del h_cal_cpu
     gc.collect()
