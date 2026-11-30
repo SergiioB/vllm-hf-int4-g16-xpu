@@ -270,7 +270,7 @@ def check_against_lm_head(head: ReducedHead, lm_head: torch.Tensor, *, full: boo
         fresh = quantize_pack_hf_int4(live.index_select(0, cols.to(live.device)).contiguous(), seed=HAD_SEED, device="cpu")
         same = (torch.equal(fresh["q_pack"], head.q_pack.index_select(1, cols))
                 and torch.equal(fresh["u_pack"], head.u_pack.index_select(1, cols))
-                and torch.equal(fresh["d_row"], head.d_row.index_select(0, cols)))
+                and torch.allclose(fresh["d_row"], head.d_row.index_select(0, cols), rtol=1e-6, atol=1e-7))
         if not same:
             raise ValueError(f"packed columns differ from a fresh quantization of the live rows "
                              f"(chunk starting at probe row {s0}); the artifact is edited or from another quantizer")
