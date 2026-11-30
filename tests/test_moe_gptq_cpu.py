@@ -937,8 +937,10 @@ def test_the_resume_file_pins_the_model_device_and_eval_digests(gemma):
     ck = torch.load(gemma["tmp"] / "stage" / "v2_gptq_resume.pt", map_location="cpu", weights_only=True)
     corpus_meta = torch.load(gemma["corpus"], weights_only=True)["meta"]
     config_sha = hashlib.sha256((gemma["src"] / "config.json").read_bytes()).hexdigest()
+    from hf_int4_g16_xpu.gptq_family import QUANTIZER, _solver_code_sha256
     assert ck["pins"] == {"architectures": json.loads((gemma["src"] / "config.json").read_text())["architectures"],
                           "num_layers": 2, "config_sha256": config_sha, "device_type": "cpu",
+                          "quantizer": QUANTIZER, "code_sha256": _solver_code_sha256(),
                           "wt_eval_sha256": corpus_meta["wt_eval_sha256"], "code_eval_sha256": corpus_meta["code_eval_sha256"]}
     assert ck["guard"]["guard_diag_floor"] == gptq_family.GUARD_DIAG_FLOOR
     assert ck["guard"]["damp_by_group"] == gptq_family.DAMP_BY_GROUP

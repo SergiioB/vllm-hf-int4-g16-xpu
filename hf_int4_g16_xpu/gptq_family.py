@@ -135,12 +135,24 @@ def guard_config() -> dict:
             "damp_by_group": {name: float(d) for name, d in DAMP_BY_GROUP.items()}}
 
 
+def _solver_code_sha256() -> str:
+    """Digest of the solver modules so a resume refuses to mix generations after a code edit."""
+    pkg_dir = Path(__file__).resolve().parent
+    h = hashlib.sha256()
+    for name in ("format.py", "gptq_family.py", "gptq_moe.py"):
+        h.update(name.encode("utf-8"))
+        h.update(b"\0")
+        h.update((pkg_dir / name).read_bytes())
+        h.update(b"\0")
+    return h.hexdigest()
+
+
 def resume_pins(*, architectures, num_layers: int, config_sha256: str, device_type: str, meta: dict) -> dict:
-    """Run facts that decide the bytes of every layer besides the guard and the run settings: the model, the device
-    and the eval sets the KL scoreboard is scored on.  Stored in the resume file and checked on resume."""
+    """Run facts that decide the bytes of every layer besides the guard and the run settings: the model, the device,
+    the quantizer code, and the eval sets the KL scoreboard is scored on.  Stored in the resume file and checked on resume."""
     return {"architectures": list(architectures or []), "num_layers": int(num_layers), "config_sha256": config_sha256,
-            "device_type": device_type, "wt_eval_sha256": meta["wt_eval_sha256"],
-            "code_eval_sha256": meta["code_eval_sha256"]}
+            "device_type": device_type, "quantizer": QUANTIZER, "code_sha256": _solver_code_sha256(),
+            "wt_eval_sha256": meta["wt_eval_sha256"], "code_eval_sha256": meta["code_eval_sha256"]}
 
 
 def refuse_mismatched_resume_pins(saved: dict | None, expected: dict) -> None:
