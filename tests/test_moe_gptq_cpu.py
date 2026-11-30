@@ -859,3 +859,160 @@ def test_every_supported_family_has_the_same_experts_contract():
         experts = Gemma4TextModel(cfg).layers[0].experts
     assert gptq_moe.is_experts_module(experts) and tuple(experts.gate_up_proj.shape) == (4, 128, 128)
     assert not gptq_moe.is_experts_module(nn.Linear(2, 2))
+
+
+# ---------------------------------------------------------------------------
+# v0.4.0: --min-expert-tokens auto (audit finding 1)
+# ---------------------------------------------------------------------------
+def test_min_expert_tokens_auto_is_the_default_and_resolves_to_the_expert_hidden_size():
+    assert gptq_family.parse_args(["--bf16-dir", "a", "--stage-dir", "b", "--corpus", "c"]).min_expert_tokens == "auto"
+    assert gptq_moe.resolve_min_expert_tokens("auto", 2816) == 2816  # Gemma-4-26B-A4B
+    assert gptq_moe.resolve_min_expert_tokens("auto", 32) == 64  # never below the floor
+    assert gptq_moe.resolve_min_expert_tokens(100, 2816) == 100  # an explicit integer wins
+    assert gptq_moe.resolve_min_expert_tokens(1, 2816) == 1
+
+
+@pytest.mark.parametrize("bad", ["0", "-5", "many", "", "2.5"])
+def test_min_expert_tokens_refuses_anything_but_auto_or_a_positive_integer(bad, capsys):
+    with pytest.raises(SystemExit):
+        gptq_family.parse_args(["--bf16-dir", "a", "--stage-dir", "b", "--corpus", "c", "--min-expert-tokens", bad])
+    assert "--min-expert-tokens" in capsys.readouterr().err
+    for setting in (0, -1, True, 2.5, "many"):
+        with pytest.raises(ValueError, match="min expert tokens"):
+            gptq_moe.resolve_min_expert_tokens(setting, 128)
+
+
+def test_auto_marks_an_under_determined_expert_cold_where_64_would_not():
+    # hidden size 128: an expert with 64 to 127 tokens has a rank-deficient H_in; 64 keeps it, auto does not
+    cold_sets = {}
+    for setting in ("auto", 64):
+        module, cap, source, fused, _, actual = _bank_inputs([90, 40, 0, 70, 3, 55])
+        threshold = gptq_moe.resolve_min_expert_tokens(setting, source.hidden_size)
+        summary, _ = gptq_family.solve_expert_bank(
+            module, source, cap, fused, threshold, signs_for_k(128, HAD_SEED), signs_for_k(64, HAD_SEED),
+            torch.device("cpu"), "t", {}, {})
+        assert threshold == {"auto": 128, 64: 64}[setting]
+        assert summary["cold_experts"] == [e for e, n in enumerate(actual) if n < threshold]
+        cold_sets[setting] = set(summary["cold_experts"])
+    in_between = [e for e, n in enumerate(actual) if 64 <= n < 128]
+    assert in_between and set(in_between) == cold_sets["auto"] - cold_sets[64]
+
+
+def test_a_default_run_resolves_auto_pins_the_number_and_accepts_the_same_number_on_resume(gemma, tmp_path):
+    stage = tmp_path / "stage-auto"
+    _, res = quantize(gemma["src"], stage, gemma["corpus"])  # no --min-expert-tokens
+    hidden = 256  # tiny Gemma-4: max(64, 256)
+    moe = res["meta"]
+    assert moe["min_expert_tokens"] == hidden and moe["min_expert_tokens_setting"] == "auto"
+    assert res["layer_logs"]["L000"]["experts"]["experts"]["min_expert_tokens"] == hidden
+    ck = torch.load(stage / "v2_gptq_resume.pt", map_location="cpu", weights_only=True)
+    assert ck["run"] == {"min_expert_tokens": hidden}  # the resolved number, not the word
+    quantize(gemma["src"], stage, gemma["corpus"], "--min-expert-tokens", str(hidden))  # same number: accepted
+    with pytest.raises(ValueError, match="run settings .*min_expert_tokens"):
+        quantize(gemma["src"], stage, gemma["corpus"], "--min-expert-tokens", "64")
+
+
+# ---------------------------------------------------------------------------
+# v0.4.0: the resume file pins everything that decides a layer's bytes (audit finding 3)
+# ---------------------------------------------------------------------------
+@pytest.fixture
+def finished_stage(gemma, tmp_path):
+    stage = tmp_path / "stage"
+    shutil.copytree(gemma["tmp"] / "stage", stage)
+    return stage
+
+
+def _resume(gemma, stage, corpus=None):
+    return quantize(gemma["src"], stage, corpus or gemma["corpus"], "--min-expert-tokens", str(gemma["threshold"]))
+
+
+def _edit_resume(stage, edit):
+    path = stage / "v2_gptq_resume.pt"
+    ck = torch.load(path, map_location="cpu", weights_only=True)
+    edit(ck)
+    torch.save(ck, path)
+
+
+def test_the_resume_file_pins_the_model_device_and_eval_digests(gemma):
+    ck = torch.load(gemma["tmp"] / "stage" / "v2_gptq_resume.pt", map_location="cpu", weights_only=True)
+    corpus_meta = torch.load(gemma["corpus"], weights_only=True)["meta"]
+    config_sha = hashlib.sha256((gemma["src"] / "config.json").read_bytes()).hexdigest()
+    assert ck["pins"] == {"architectures": json.loads((gemma["src"] / "config.json").read_text())["architectures"],
+                          "num_layers": 2, "config_sha256": config_sha, "device_type": "cpu",
+                          "wt_eval_sha256": corpus_meta["wt_eval_sha256"], "code_eval_sha256": corpus_meta["code_eval_sha256"]}
+    assert ck["guard"]["guard_diag_floor"] == gptq_family.GUARD_DIAG_FLOOR
+    assert ck["guard"]["damp_by_group"] == gptq_family.DAMP_BY_GROUP
+
+
+@pytest.mark.parametrize("key,wrong", [("architectures", ["SomethingElse"]), ("num_layers", 3), ("config_sha256", "0" * 64),
+                                       ("device_type", "xpu"), ("wt_eval_sha256", "1" * 64), ("code_eval_sha256", "2" * 64)])
+def test_resume_refuses_every_changed_pin(gemma, finished_stage, key, wrong):
+    _edit_resume(finished_stage, lambda ck: ck["pins"].__setitem__(key, wrong))
+    with pytest.raises(ValueError, match=rf"resume file pins differ.*{key}"):
+        _resume(gemma, finished_stage)
+
+
+def test_resume_refuses_a_file_without_pins(gemma, finished_stage):
+    _edit_resume(finished_stage, lambda ck: ck.pop("pins"))
+    with pytest.raises(ValueError, match="resume file pins differ.*predates"):
+        _resume(gemma, finished_stage)
+
+
+def test_resume_refuses_different_eval_rows_with_the_same_calibration_rows(gemma, finished_stage, tmp_path):
+    corpus = torch.load(gemma["corpus"], weights_only=True)
+    corpus["wt_eval_rows"] = np.random.default_rng(99).integers(0, VOCAB, (4, 512)).tolist()
+    corpus["meta"]["wt_eval_sha256"] = sha_ids(corpus["wt_eval_rows"])
+    other = tmp_path / "other-corpus.pt"
+    torch.save(corpus, other)
+    with pytest.raises(ValueError, match="resume file pins differ.*wt_eval_sha256"):
+        _resume(gemma, finished_stage, other)
+
+
+def test_resume_refuses_a_changed_diag_floor(gemma, finished_stage, monkeypatch):
+    monkeypatch.setattr(gptq_family, "GUARD_DIAG_FLOOR", 1e-4)
+    with pytest.raises(ValueError, match="guard settings"):
+        _resume(gemma, finished_stage)
+
+
+def test_resume_refuses_changed_group_damping(gemma, finished_stage, monkeypatch):
+    monkeypatch.setitem(gptq_family.DAMP_BY_GROUP, "mlp_in", 0.2)
+    with pytest.raises(ValueError, match="guard settings"):
+        _resume(gemma, finished_stage)
+
+
+def test_resume_with_every_pin_unchanged_is_accepted(gemma, finished_stage):
+    _, again = _resume(gemma, finished_stage)
+    assert again["results"] == gemma["res"]["results"]
+
+
+# ---------------------------------------------------------------------------
+# v0.4.0: a scaled embedding without its scale fails closed (audit finding 4)
+# ---------------------------------------------------------------------------
+def test_embed_scale_of_returns_the_scale_none_for_plain_embeddings_and_raises_on_a_missing_one():
+    from hf_int4_g16_xpu.calibration import embed_scale_of
+
+    class ToyScaledWordEmbedding(nn.Embedding):
+        pass
+
+    scaled = ToyScaledWordEmbedding(4, 2)
+    scaled.scalar_embed_scale = 53.07
+    assert embed_scale_of(scaled) == 53.07
+    assert embed_scale_of(nn.Embedding(4, 2)) is None  # Llama, Qwen: no scale, nothing to apply
+    assert embed_scale_of(None) is None  # a shell without embed_tokens
+    with pytest.raises(ValueError, match="ToyScaledWordEmbedding has no scalar_embed_scale"):
+        embed_scale_of(ToyScaledWordEmbedding(4, 2))
+
+
+def test_the_quantizer_refuses_a_gemma_run_whose_embedding_lost_its_scale(gemma, tmp_path, monkeypatch):
+    from transformers.models.gemma4 import modeling_gemma4
+
+    cls = modeling_gemma4.Gemma4TextScaledWordEmbedding
+    original = cls.__init__
+
+    def init_without_scale(self, *args, **kwargs):
+        original(self, *args, **kwargs)
+        del self.scalar_embed_scale
+
+    monkeypatch.setattr(cls, "__init__", init_without_scale)
+    with pytest.raises(ValueError, match="scalar_embed_scale"):
+        quantize(gemma["src"], tmp_path / "stage", gemma["corpus"], "--min-expert-tokens", str(gemma["threshold"]))

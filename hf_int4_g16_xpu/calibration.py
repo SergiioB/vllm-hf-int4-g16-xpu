@@ -29,6 +29,20 @@ from .format import HAD_SEED, rotate_had_noperm, signs_for_k
 KNOWN_LAYER_TYPES = {"full_attention", "linear_attention", "sliding_attention"}
 
 
+def embed_scale_of(embed: nn.Module | None) -> float | None:
+    """The scale a scaled word embedding applies to its output, ``None`` for a plain embedding.
+
+    Gemma-family embeddings multiply by ``sqrt(hidden_size)``.  A class named ``*ScaledWordEmbedding`` without a
+    ``scalar_embed_scale`` attribute (a renamed field in a newer transformers) raises: skipping the scale would make
+    the reference and every quantized arm agree with each other and disagree with the real model.
+    """
+    scale = getattr(embed, "scalar_embed_scale", None)
+    if scale is None and type(embed).__name__.endswith("ScaledWordEmbedding"):
+        raise ValueError(f"{type(embed).__name__} has no scalar_embed_scale: refusing to run without its embedding "
+                         "scale (transformers renamed the attribute?)")
+    return scale
+
+
 @dataclass
 class CalibrationData:
     rows: list[list[int]]
@@ -459,7 +473,7 @@ def stream_calibration_means(
     if getattr(cfg, "hidden_size_per_layer_input", None):
         raise ValueError("streaming calibration does not support per-layer input embeddings")
     # Gemma-family embeddings are scaled by sqrt(H), rounded in the weight dtype.
-    embed_scale = getattr(getattr(base, "embed_tokens", None), "scalar_embed_scale", None)
+    embed_scale = embed_scale_of(getattr(base, "embed_tokens", None))
     del base, dummy
     gc.collect()
 

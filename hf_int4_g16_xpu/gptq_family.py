@@ -16,7 +16,8 @@ tensors; the outcome is recorded in ``layer_logs[*]["stability"]`` and in the la
 
 Routed experts (``gptq_moe``): each expert gets its own Hessians from the tokens routed to it (``gate``/``up``
 share ``H_in[e]``, ``down`` has ``H_down[e]``) and goes through the same guard.  An expert with fewer than
-``--min-expert-tokens`` routed tokens is written as RTN with solver mode ``rtn_cold_expert``.  Routers and
+``--min-expert-tokens`` routed tokens (default ``auto``: ``max(64, hidden_size)``, so an under-determined Hessian
+never reaches GPTQ unless asked to) is written as RTN with solver mode ``rtn_cold_expert``.  Routers and
 every tensor matching ``--skip-patterns`` (default: the converter's) stay in BF16, as do projections whose
 width fits no Hadamard block.  ``--chat-eval FILE`` adds the ``ood_chat`` KL domain from a standalone file of
 chat-templated rows (``build_gptq_corpus.py --chat-prompts``); the pinned corpus is never modified.
@@ -32,14 +33,16 @@ What it writes under ``--stage-dir``:
   v2_gptq_kl.json                       KL, PPL and top-1 agreement against BF16 for four arms, per domain
                                         (BF16_reference, RTN_W4A16, V2_GPTQ_W4A16, V2_GPTQ_W4A8)
   v2_gptq_kl_pertoken.npz               per-token KL for every arm
-  v2_gptq_resume.pt                     resume file, written every four layers; pins the guard settings and,
-                                        for MoE or chat evaluation, the run settings
+  v2_gptq_resume.pt                     resume file, written every four layers; pins the guard settings (with
+                                        the diagonal floor and per-group damping), the model, layer count,
+                                        device type, eval-set digests and, for MoE or chat evaluation, the
+                                        run settings
 
 The RTN control arm is computed in memory with this package's own ``quantize_pack_hf_int4``
 (same seed, no BiasCorr).  Build the corpus with ``build_gptq_corpus.py`` first.
 
     python3 quantize_gptq.py --bf16-dir DIR --stage-dir DIR --corpus corpus.pt [--device xpu:0]
-                             [--min-expert-tokens 64] [--chat-eval chat_eval.pt] [--skip-patterns ...]
+                             [--min-expert-tokens auto|N] [--chat-eval chat_eval.pt] [--skip-patterns ...]
 """
 import argparse
 import functools
@@ -60,7 +63,7 @@ import torch.nn.functional as F
 from safetensors import safe_open
 from safetensors.torch import save_file as save_safetensors
 
-from .calibration import KNOWN_LAYER_TYPES
+from .calibration import KNOWN_LAYER_TYPES, embed_scale_of
 from . import gptq_corpus
 from .converter import (
     DEFAULT_SKIP,
@@ -87,10 +90,12 @@ from .format import (
 )
 from .gptq_moe import (
     COLD_EXPERT_MODE,
-    MIN_EXPERT_TOKENS,
+    MIN_EXPERT_TOKENS_AUTO,
     ExpertHessians,
     expert_hessian_gib,
     is_experts_module,
+    parse_min_expert_tokens,
+    resolve_min_expert_tokens,
     w4a8_experts_forward,
 )
 from .tensor_manifest import packed_sha256, tensor_sha256
@@ -125,7 +130,28 @@ def guard_config() -> dict:
     """The guard settings that decide which bytes a layer gets; stored in the resume file and checked on resume."""
     return {"guard_sqnr_margin_db": float(GUARD_SQNR_MARGIN_DB),
             "guard_diag_damps": [float(d) for d in GUARD_DIAG_DAMP],
-            "guard_iso_damps": [float(a) for a in GUARD_ISO_DAMP]}
+            "guard_iso_damps": [float(a) for a in GUARD_ISO_DAMP],
+            "guard_diag_floor": float(GUARD_DIAG_FLOOR),
+            "damp_by_group": {name: float(d) for name, d in DAMP_BY_GROUP.items()}}
+
+
+def resume_pins(*, architectures, num_layers: int, config_sha256: str, device_type: str, meta: dict) -> dict:
+    """Run facts that decide the bytes of every layer besides the guard and the run settings: the model, the device
+    and the eval sets the KL scoreboard is scored on.  Stored in the resume file and checked on resume."""
+    return {"architectures": list(architectures or []), "num_layers": int(num_layers), "config_sha256": config_sha256,
+            "device_type": device_type, "wt_eval_sha256": meta["wt_eval_sha256"],
+            "code_eval_sha256": meta["code_eval_sha256"]}
+
+
+def refuse_mismatched_resume_pins(saved: dict | None, expected: dict) -> None:
+    """Raise ``ValueError`` naming every pin where the resume file and this run disagree."""
+    if saved == expected:
+        return
+    saved = saved or {}
+    differ = sorted({k for k in expected if saved.get(k) != expected[k]} | (set(saved) - set(expected)))
+    raise ValueError("resume file pins differ from this run: "
+                     + "; ".join(f"{k}: saved {saved.get(k)!r}, now {expected.get(k)!r}" for k in differ)
+                     + " (a missing pin means the file predates it); start a new stage dir")
 
 ARMS = ["BF16_reference", "RTN_W4A16", "V2_GPTQ_W4A16", "V2_GPTQ_W4A8"]
 BODY_ARMS = [a for a in ARMS if a != "BF16_reference"]
@@ -705,8 +731,10 @@ def parse_args(argv=None):
     ap.add_argument("--stage-dir", required=True, help="output folder (layer files, KL json, resume file)")
     ap.add_argument("--corpus", required=True, help="corpus.pt written by build_gptq_corpus.py")
     ap.add_argument("--device", default="xpu:0", help="xpu:0 for a real run, cpu for a tiny model")
-    ap.add_argument("--min-expert-tokens", type=int, default=MIN_EXPERT_TOKENS,
-                    help="a routed expert with fewer calibration tokens is written as RTN (rtn_cold_expert)")
+    ap.add_argument("--min-expert-tokens", type=parse_min_expert_tokens, default=MIN_EXPERT_TOKENS_AUTO,
+                    metavar="auto|N",
+                    help="a routed expert with fewer calibration tokens is written as RTN (rtn_cold_expert); "
+                         "auto = max(64, expert hidden size), e.g. 2816 for Gemma-4")
     ap.add_argument("--chat-eval", default=None, metavar="FILE",
                     help="chat-templated eval rows (build_gptq_corpus.py --chat-prompts): also score KL on them (domain ood_chat)")
     ap.add_argument("--skip-patterns", default=DEFAULT_SKIP,
@@ -716,8 +744,6 @@ def parse_args(argv=None):
 
 def main(argv=None):
     args = parse_args(argv)
-    if args.min_expert_tokens < 1:
-        raise ValueError(f"--min-expert-tokens must be at least 1, got {args.min_expert_tokens}")
     DEV = torch.device(args.device)
     BF16_DIR = args.bf16_dir
     STAGE_DIR = Path(args.stage_dir)
@@ -739,7 +765,8 @@ def main(argv=None):
         raise ValueError("corpus meta reports 6-gram overlap between calibration and evaluation text")
 
     BF = ShardReader(BF16_DIR, max_open=2)
-    cfg_raw = json.load(open(os.path.join(BF16_DIR, "config.json")))
+    config_bytes = Path(BF16_DIR, "config.json").read_bytes()
+    cfg_raw = json.loads(config_bytes)
     Cfg, Model, text_cfg, P, mrope = load_arch(cfg_raw)
     full_cfg = Cfg(**text_cfg)
     full_cfg._attn_implementation = "sdpa"
@@ -763,14 +790,17 @@ def main(argv=None):
         require_packable(quant_sources)
     finally:
         shard_handles.clear()
+    min_tokens = resolve_min_expert_tokens(args.min_expert_tokens, max((s.hidden_size for s in quant_sources), default=0))
     run_pins: dict = {}
     if quant_sources:
-        run_pins["min_expert_tokens"] = int(args.min_expert_tokens)
+        run_pins["min_expert_tokens"] = min_tokens
     if chat_info:
         run_pins["eval_domains"], run_pins["chat_eval_sha256"] = domains, chat_info["ood_chat_eval_sha256"]
     if args.skip_patterns != DEFAULT_SKIP:
         run_pins["skip_patterns"] = args.skip_patterns
     run_pins = run_pins or None
+    pins = resume_pins(architectures=cfg_raw.get("architectures"), num_layers=num_layers,
+                       config_sha256=hashlib.sha256(config_bytes).hexdigest(), device_type=DEV.type, meta=meta)
 
     tiny_cfg_dict = dict(text_cfg)
     tiny_cfg_dict["num_hidden_layers"] = 1
@@ -788,7 +818,7 @@ def main(argv=None):
     rotary_emb = type(shell.rotary_emb)(config=full_cfg, device=DEV)
     rope_by_layer_type = "layer_type" in inspect.signature(rotary_emb.forward).parameters  # Gemma: local/global RoPE
     # Gemma-family embeddings are scaled by sqrt(H), rounded in the weight dtype.
-    embed_scale = getattr(getattr(shell, "embed_tokens", None), "scalar_embed_scale", None)
+    embed_scale = embed_scale_of(getattr(shell, "embed_tokens", None))
     logit_cap = getattr(full_cfg, "final_logit_softcapping", None)
     norm_mod = type(shell.norm)(full_cfg.hidden_size, eps=full_cfg.rms_norm_eps)
     norm_mod.load_state_dict({"weight": BF.get(P + "norm.weight")})
@@ -849,6 +879,7 @@ def main(argv=None):
         if ck.get("run") != run_pins:
             raise ValueError(f"resume file was written with run settings {ck.get('run')!r} (None = defaults), this run "
                              f"uses {run_pins!r}; start a new stage dir")
+        refuse_mismatched_resume_pins(ck.get("pins"), pins)
         start_layer = int(ck["next_layer"])
         h_cal_cpu = ck["h_cal_cpu"]
         bf16_states = {d: ck["bf16_states"][d].to(DEV) for d in domains}
@@ -1022,11 +1053,11 @@ def main(argv=None):
         for rel, module, source, fused_cpu in banks:
             cap = caps[rel]
             print(f"[L{lidx}] experts {rel}: E={source.num_experts} routed tokens min/max "
-                  f"{min(cap.counts)}/{max(cap.counts)}, cold(<{args.min_expert_tokens})="
-                  f"{sum(c < args.min_expert_tokens for c in cap.counts)}", flush=True)
+                  f"{min(cap.counts)}/{max(cap.counts)}, cold(<{min_tokens})="
+                  f"{sum(c < min_tokens for c in cap.counts)}", flush=True)
             with torch.no_grad():
                 expert_logs[rel], expert_arms[rel] = solve_expert_bank(
-                    module, source, cap, fused_cpu, args.min_expert_tokens, get_signs(source.hidden_size),
+                    module, source, cap, fused_cpu, min_tokens, get_signs(source.hidden_size),
                     get_signs(source.intermediate_size), DEV, f"L{lidx}.{rel}", layer_save_tensors, layer_meta)
             quantized_expert_count += source.num_experts * len(EXPERT_PROJECTIONS)
         del caps
@@ -1099,6 +1130,7 @@ def main(argv=None):
                 "cal_sha256": meta["cal_sha256"],
                 "guard": guard_config(),
                 "run": run_pins,
+                "pins": pins,
                 "h_cal_cpu": h_cal_cpu,
                 "bf16_states": {d: bf16_states[d].cpu() for d in domains},
                 "states": {a: {d: states[a][d].cpu() for d in domains} for a in BODY_ARMS},
@@ -1178,7 +1210,8 @@ def main(argv=None):
               for a, b in comparisons}
     moe_meta = {}
     if quant_sources:
-        moe_meta = {"quantized_expert_matrices": quantized_expert_count, "min_expert_tokens": args.min_expert_tokens,
+        moe_meta = {"quantized_expert_matrices": quantized_expert_count, "min_expert_tokens": min_tokens,
+                    "min_expert_tokens_setting": args.min_expert_tokens,
                     "expert_hessian_fp64_gib_per_layer_max": round(peak_hessian_gib, 3)}
     out = {
         "experiment": f"V2 family run: sequential closed-loop Full-H uncentered GPTQ into {format_version}",

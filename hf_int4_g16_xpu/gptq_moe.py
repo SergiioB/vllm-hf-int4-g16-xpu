@@ -15,19 +15,47 @@ Host memory of one layer is ``E * (H^2 + I^2) * 8`` bytes at most (:func:`expert
 while the experts are solved one after the other.  Gemma-4-26B-A4B (E=128, H=2816, I=704): 8.04 GiB.
 
 Cold experts.  An expert that received fewer than ``min_tokens`` routed tokens has a Hessian of rank below
-that count; GPTQ on it fits noise.  ``gptq_family`` writes the RTN solution for it and labels it
-``COLD_EXPERT_MODE``.
+that count; GPTQ on it fits noise, and the stability guard cannot see it because it judges a candidate on the same
+Hessian.  ``gptq_family`` writes the RTN solution for it and labels it ``COLD_EXPERT_MODE``.  The default threshold
+is ``"auto"``: ``max(MIN_EXPERT_TOKENS_FLOOR, hidden_size)``, the count at which ``H_in`` can have full rank
+(:func:`resolve_min_expert_tokens`).
 """
 from __future__ import annotations
+
+import argparse
 
 import torch
 import torch.nn.functional as F
 
 from .format import rotate_had_noperm
 
-MIN_EXPERT_TOKENS = 64
+MIN_EXPERT_TOKENS_FLOOR = 64
+MIN_EXPERT_TOKENS_AUTO = "auto"
 COLD_EXPERT_MODE = "rtn_cold_expert"
 _FORWARD_ARGS = ("hidden_states", "top_k_index", "top_k_weights")
+
+
+def parse_min_expert_tokens(text: str) -> int | str:
+    """``--min-expert-tokens`` value: ``"auto"`` or an integer of at least 1 (``argparse.ArgumentTypeError`` otherwise)."""
+    if text == MIN_EXPERT_TOKENS_AUTO:
+        return text
+    try:
+        value = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"must be '{MIN_EXPERT_TOKENS_AUTO}' or an integer, got {text!r}") from None
+    if value < 1:
+        raise argparse.ArgumentTypeError(f"must be at least 1, got {value}")
+    return value
+
+
+def resolve_min_expert_tokens(setting: int | str, hidden_size: int) -> int:
+    """The cold-expert threshold in tokens: an explicit integer as given, ``"auto"`` as
+    ``max(MIN_EXPERT_TOKENS_FLOOR, hidden_size)`` (2816 for Gemma-4-26B-A4B)."""
+    if setting == MIN_EXPERT_TOKENS_AUTO:
+        return max(MIN_EXPERT_TOKENS_FLOOR, int(hidden_size))
+    if isinstance(setting, bool) or not isinstance(setting, int) or setting < 1:
+        raise ValueError(f"min expert tokens must be '{MIN_EXPERT_TOKENS_AUTO}' or an integer >= 1, got {setting!r}")
+    return setting
 
 
 def expert_hessian_gib(num_experts: int, hidden: int, inter: int) -> float:
