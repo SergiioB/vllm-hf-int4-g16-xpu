@@ -203,25 +203,29 @@ def unrot_noperm_f32(Xr: torch.Tensor, signs: torch.Tensor) -> torch.Tensor:
     return ((Xr.float().reshape(-1, block) @ _had_f32(block, str(Xr.device))).reshape(Xr.shape)) * signs.float()
 
 
-def blk32_paired_ci_windowed(arr_a, arr_b, n_boot=10000, seed=20261125):
-    """Paired 32-token block bootstrap over ``n`` windows of 511 predicted tokens (n = len(arr) / 511)."""
-    n_win, rem = divmod(len(arr_a), SEQ_LEN - 1)
+def blk32_paired_ci_windowed(arr_a, arr_b, n_boot=10000, seed=20261125, win_len=SEQ_LEN - 1):
+    """Paired 32-token block bootstrap over ``n`` windows of ``win_len`` predicted tokens."""
+    if win_len < 1 or win_len > SEQ_LEN - 1:
+        raise ValueError(f"invalid bootstrap win_len {win_len}")
+    n_win, rem = divmod(len(arr_a), win_len)
     if rem or n_win < 1 or len(arr_b) != len(arr_a):
-        raise ValueError(f"per-token arrays of {len(arr_a)} and {len(arr_b)} are not whole windows of {SEQ_LEN - 1}")
-    diff = (np.asarray(arr_a, dtype=np.float64) - np.asarray(arr_b, dtype=np.float64)).reshape(n_win, SEQ_LEN - 1)
+        raise ValueError(f"per-token arrays of {len(arr_a)} and {len(arr_b)} are not whole windows of {win_len}")
+    diff = (np.asarray(arr_a, dtype=np.float64) - np.asarray(arr_b, dtype=np.float64)).reshape(n_win, win_len)
     point = float(diff.mean())
-    lens = [32] * 15 + [31]
-    block_sums = np.zeros((n_win, 16), dtype=np.float64)
+    full, tail = divmod(win_len, 32)
+    lens = [32] * full + ([tail] if tail else [])
+    n_blocks = len(lens)
+    block_sums = np.zeros((n_win, n_blocks), dtype=np.float64)
     pos = 0
     for bi, ln in enumerate(lens):
         block_sums[:, bi] = diff[:, pos : pos + ln].sum(axis=1)
         pos += ln
-    if pos != SEQ_LEN - 1:
-        raise ValueError(f"bootstrap blocks cover {pos} positions, expected {SEQ_LEN - 1}")
+    if pos != win_len:
+        raise ValueError(f"bootstrap blocks cover {pos} positions, expected {win_len}")
     rng = np.random.default_rng(seed)
-    idx = rng.integers(0, 16, size=(n_boot, n_win, 16))
-    flat = block_sums.reshape(-1)[np.arange(n_win)[None, :, None] * 16 + idx]
-    boots = flat.sum(axis=2).mean(axis=1) / float(SEQ_LEN - 1)
+    idx = rng.integers(0, n_blocks, size=(n_boot, n_win, n_blocks))
+    flat = block_sums.reshape(-1)[np.arange(n_win)[None, :, None] * n_blocks + idx]
+    boots = flat.sum(axis=2).mean(axis=1) / float(win_len)
     lo, hi = np.percentile(boots, [2.5, 97.5])
     return {
         "delta_a_minus_b": round(point, 8),
@@ -728,6 +732,29 @@ def check_row_prefix(prefix: list[int], row_sets: dict[str, list]) -> None:
                          "rebuild the corpus and chat eval file with build_gptq_corpus.py from v0.4.1 or later")
 
 
+def resolve_eval_starts(meta: dict, cal_rows: list, eval_rows: dict[str, list],
+                        bos_prefix: list[int] | None) -> dict[str, int]:
+    """First scored target position per eval domain; fail closed on chat-wrapped corpus metadata."""
+    if meta.get("chat_template_wrapped"):
+        rp = meta.get("row_prefix_ids")
+        es = meta.get("eval_start_pos")
+        if not isinstance(rp, list) or not rp or not all(isinstance(x, int) and not isinstance(x, bool) for x in rp):
+            raise ValueError("chat_template_wrapped corpus needs a non-empty integer list meta.row_prefix_ids")
+        if not isinstance(es, int) or isinstance(es, bool) or es != len(rp) or not (1 <= es < SEQ_LEN):
+            raise ValueError(f"chat_template_wrapped corpus has invalid meta.eval_start_pos={es!r} for prefix len {len(rp)}")
+        if bos_prefix and rp[: len(bos_prefix)] != bos_prefix:
+            raise ValueError(f"chat_template_wrapped row_prefix_ids {rp[:len(bos_prefix)]} does not start with BOS {bos_prefix}")
+        bad = {name: sum(1 for r in rows if [int(x) for x in r[:es]] != rp)
+               for name, rows in (("cal", cal_rows), ("wt2", eval_rows["wt2"]), ("code", eval_rows["code"]))}
+        bad = {k: v for k, v in bad.items() if v}
+        if bad:
+            raise ValueError(f"chat_template_wrapped rows missing meta.row_prefix_ids: {bad}")
+        return {dom: (1 if dom == "ood_chat" else es) for dom in eval_rows}
+    if "eval_start_pos" in meta and meta["eval_start_pos"] != 1:
+        raise ValueError(f"non-chat corpus has unexpected meta.eval_start_pos={meta['eval_start_pos']!r}")
+    return {dom: 1 for dom in eval_rows}
+
+
 def read_eval_rows(corpus: dict, meta: dict, chat_eval: str | None) -> tuple[dict[str, list], dict]:
     """Eval rows by domain, checked against their digests: wt2 and code from the corpus, ood_chat from ``chat_eval``.
 
@@ -748,7 +775,9 @@ def read_eval_rows(corpus: dict, meta: dict, chat_eval: str | None) -> tuple[dic
         chat = payload["ood_chat_eval_rows"]
         if sha256_ids(chat) != payload["meta"]["ood_chat_eval_sha256"]:
             raise ValueError(f"{chat_eval}: rows do not match meta ood_chat_eval_sha256: tampered chat eval file")
-        shared = gptq_corpus.ngrams(chat) & gptq_corpus.ngrams(corpus["cal_rows"])
+        cal_start = int(meta.get("eval_start_pos", 0)) if meta.get("chat_template_wrapped") else 0
+        cal_for_overlap = [r[cal_start:] for r in corpus["cal_rows"]] if cal_start else corpus["cal_rows"]
+        shared = gptq_corpus.ngrams(chat) & gptq_corpus.ngrams(cal_for_overlap)
         if shared:
             raise ValueError(f"{chat_eval}: the chat eval rows share {len(shared)} 6-grams with the calibration rows")
         rows["ood_chat"] = chat
@@ -801,6 +830,7 @@ def main(argv=None):
     prefix = tokenizer_row_prefix(BF16_DIR)
     if prefix is not None:
         check_row_prefix(prefix, {"cal": cal_rows, **eval_rows})
+    eval_start_by_dom = resolve_eval_starts(meta, cal_rows, eval_rows, prefix)
 
     BF = ShardReader(BF16_DIR, max_open=2)
     config_bytes = Path(BF16_DIR, "config.json").read_bytes()
@@ -829,11 +859,16 @@ def main(argv=None):
     finally:
         shard_handles.clear()
     min_tokens = resolve_min_expert_tokens(args.min_expert_tokens, max((s.hidden_size for s in quant_sources), default=0))
+    arms = list(ARMS) + (["V2_GPTQ_AUTO"] if quant_sources else [])
+    body_arms = [a for a in arms if a != "BF16_reference"]
     run_pins: dict = {}
     if quant_sources:
         run_pins["min_expert_tokens"] = min_tokens
     if chat_info:
         run_pins["eval_domains"], run_pins["chat_eval_sha256"] = domains, chat_info["ood_chat_eval_sha256"]
+    if meta.get("chat_template_wrapped"):
+        run_pins["chat_template_wrapped"] = True
+        run_pins["eval_start_pos"] = eval_start_by_dom["wt2"]
     if args.skip_patterns != DEFAULT_SKIP:
         run_pins["skip_patterns"] = args.skip_patterns
     run_pins = run_pins or None
@@ -921,7 +956,7 @@ def main(argv=None):
         start_layer = int(ck["next_layer"])
         h_cal_cpu = ck["h_cal_cpu"]
         bf16_states = {d: ck["bf16_states"][d].to(DEV) for d in domains}
-        states = {a: {d: ck["states"][a][d].to(DEV) for d in domains} for a in BODY_ARMS}
+        states = {a: {d: ck["states"][a][d].to(DEV) for d in domains} for a in body_arms}
         layer_logs = ck["layer_logs"]
         quantized_count = int(ck["quantized_count"])
         quantized_expert_count = int(ck.get("quantized_expert_count", 0))
@@ -933,7 +968,7 @@ def main(argv=None):
             emb_w = BF.get(P + "embed_tokens.weight").to(device=DEV, dtype=torch.bfloat16)
             bf16_states = {d: embed(torch.tensor(eval_rows[d], dtype=torch.long, device=DEV), emb_w) for d in domains}
             cal_ids = torch.tensor(cal_rows, dtype=torch.long)
-            states = {a: {d: bf16_states[d].clone() for d in domains} for a in BODY_ARMS}
+            states = {a: {d: bf16_states[d].clone() for d in domains} for a in body_arms}
             h_cal_cpu = torch.empty((n_cal, SEQ_LEN, full_cfg.hidden_size), dtype=torch.bfloat16, device="cpu")
             for s0 in range(0, n_cal, 32):
                 s1 = min(s0 + 32, n_cal)
@@ -1131,6 +1166,10 @@ def main(argv=None):
                 states["V2_GPTQ_W4A16"][dom] = run_layer(states["V2_GPTQ_W4A16"][dom], ctx_for(len(eval_rows[dom])))
             for n, m in linears:
                 set_w4a8_forward(m, gptq_wi8_t[n], gptq_drow[n], get_signs(m.in_features), None)
+            if "V2_GPTQ_AUTO" in body_arms:
+                # Matches live HF_INT4_G16_MODE=auto on MoE: dense linears W4A8, routed experts W4A16.
+                for dom in domains:
+                    states["V2_GPTQ_AUTO"][dom] = run_layer(states["V2_GPTQ_AUTO"][dom], ctx_for(len(eval_rows[dom])))
             for rel, module, source, _ in banks:
                 module.forward = w4a8_experts_forward(module, expert_arms[rel]["tables"], get_signs(source.hidden_size),
                                                       get_signs(source.intermediate_size), live_w4a8_gemm)
@@ -1171,7 +1210,7 @@ def main(argv=None):
                 "pins": pins,
                 "h_cal_cpu": h_cal_cpu,
                 "bf16_states": {d: bf16_states[d].cpu() for d in domains},
-                "states": {a: {d: states[a][d].cpu() for d in domains} for a in BODY_ARMS},
+                "states": {a: {d: states[a][d].cpu() for d in domains} for a in body_arms},
                 "layer_logs": layer_logs,
                 "quantized_count": quantized_count,
                 "quantized_expert_count": quantized_expert_count,
@@ -1197,7 +1236,7 @@ def main(argv=None):
 
     # Final true-causal KL vs BF16 per domain, PPL, top-1 agreement, paired 32-token block bootstrap
     print(f"\n=== FINAL true-causal KL evaluation: " + ", ".join(
-        f"{dom} {len(eval_rows[dom])}x{SEQ_LEN - 1} tokens" for dom in domains) + " ===", flush=True)
+        f"{dom} {len(eval_rows[dom])}x{SEQ_LEN - eval_start_by_dom[dom]} tokens" for dom in domains) + " ===", flush=True)
     lm_head_w = BF.get(head_key).to(device=DEV, dtype=torch.bfloat16)
 
     def head_logits(h: torch.Tensor) -> torch.Tensor:
@@ -1205,21 +1244,22 @@ def main(argv=None):
         return z if logit_cap is None else torch.tanh(z / logit_cap) * logit_cap
 
     ref_norm = {dom: norm_mod(bf16_states[dom]).cpu() for dom in domains}
-    targets = {dom: torch.tensor([t for ch in eval_rows[dom] for t in ch[1:]], dtype=torch.long, device=DEV)
+    targets = {dom: torch.tensor([t for ch in eval_rows[dom] for t in ch[eval_start_by_dom[dom]:]], dtype=torch.long, device=DEV)
                for dom in domains}
-    ntok = {dom: len(eval_rows[dom]) * (SEQ_LEN - 1) for dom in domains}  # 2044 for the 4-row wt2 and code sets
-    kl_arr = {dom: {a: np.zeros(ntok[dom], dtype=np.float64) for a in ARMS} for dom in domains}
-    nll_arr = {dom: {a: np.zeros(ntok[dom], dtype=np.float64) for a in ARMS} for dom in domains}
-    top_arr = {dom: {a: np.zeros(ntok[dom], dtype=np.float64) for a in ARMS} for dom in domains}
+    ntok = {dom: len(eval_rows[dom]) * (SEQ_LEN - eval_start_by_dom[dom]) for dom in domains}
+    kl_arr = {dom: {a: np.zeros(ntok[dom], dtype=np.float64) for a in arms} for dom in domains}
+    nll_arr = {dom: {a: np.zeros(ntok[dom], dtype=np.float64) for a in arms} for dom in domains}
+    top_arr = {dom: {a: np.zeros(ntok[dom], dtype=np.float64) for a in arms} for dom in domains}
 
     with torch.no_grad():
-        body_norm = {a: {dom: norm_mod(states[a][dom]) for dom in domains} for a in BODY_ARMS}
+        body_norm = {a: {dom: norm_mod(states[a][dom]) for dom in domains} for a in body_arms}
         for dom in domains:
-            hb = ref_norm[dom].to(DEV)[:, :-1, :].reshape(-1, full_cfg.hidden_size)
+            s_eval = eval_start_by_dom[dom]
+            hb = ref_norm[dom].to(DEV)[:, s_eval - 1 : -1, :].reshape(-1, full_cfg.hidden_size)
             tgt = targets[dom]
             hidden_flat = {"BF16_reference": hb}
-            for a in BODY_ARMS:
-                hidden_flat[a] = body_norm[a][dom][:, :-1, :].reshape(-1, full_cfg.hidden_size)
+            for a in body_arms:
+                hidden_flat[a] = body_norm[a][dom][:, s_eval - 1 : -1, :].reshape(-1, full_cfg.hidden_size)
             bs = 64
             for i0 in range(0, ntok[dom], bs):
                 i1 = min(i0 + bs, ntok[dom])
@@ -1230,7 +1270,7 @@ def main(argv=None):
                 ref_top1 = ref_logits.argmax(dim=-1)
                 nll_arr[dom]["BF16_reference"][i0:i1] = (-ref_logp[idx, tgt[i0:i1]]).cpu().numpy()
                 top_arr[dom]["BF16_reference"][i0:i1] = 1.0
-                for a in BODY_ARMS:
+                for a in body_arms:
                     logits = head_logits(hidden_flat[a][i0:i1])
                     logp = F.log_softmax(logits, dim=-1)
                     kl_arr[dom][a][i0:i1] = (ref_p * (ref_logp - logp)).sum(dim=-1).cpu().numpy()
@@ -1242,9 +1282,13 @@ def main(argv=None):
         "nll": round(float(nll_arr[dom][a].mean()), 8),
         "ppl": round(float(math.exp(nll_arr[dom][a].mean())), 5),
         "top1_agreement": round(float(top_arr[dom][a].mean()), 6),
-    } for dom in domains} for a in ARMS}
+    } for dom in domains} for a in arms}
     comparisons = [("V2_GPTQ_W4A16", "RTN_W4A16"), ("V2_GPTQ_W4A8", "RTN_W4A16"), ("V2_GPTQ_W4A8", "V2_GPTQ_W4A16")]
-    paired = {f"{a}_minus_{b}": {dom: blk32_paired_ci_windowed(kl_arr[dom][a], kl_arr[dom][b]) for dom in domains}
+    if "V2_GPTQ_AUTO" in arms:
+        comparisons += [("V2_GPTQ_AUTO", "RTN_W4A16"), ("V2_GPTQ_AUTO", "V2_GPTQ_W4A16")]
+    paired = {f"{a}_minus_{b}": {dom: blk32_paired_ci_windowed(kl_arr[dom][a], kl_arr[dom][b],
+                                                               win_len=SEQ_LEN - eval_start_by_dom[dom])
+                                 for dom in domains}
               for a, b in comparisons}
     moe_meta = {}
     if quant_sources:
@@ -1283,10 +1327,10 @@ def main(argv=None):
         json.dump(out, f, indent=2, allow_nan=False)
     os.replace(tmp, OUT_JSON)
     np.savez_compressed(STAGE_DIR / "v2_gptq_kl_pertoken.npz",
-                        **{f"{dom}__{a}": kl_arr[dom][a] for dom in domains for a in ARMS})
+                        **{f"{dom}__{a}": kl_arr[dom][a] for dom in domains for a in arms})
 
     print("\n=== V2 FAMILY CAUSAL SCOREBOARD ===", flush=True)
-    for a in ARMS:
+    for a in arms:
         r = results[a]
         print(f"  {a:16s} | " + " | ".join(
             f"{dom.upper()} KL={r[dom]['kl']:.6f} PPL={r[dom]['ppl']:7.3f} T1={r[dom]['top1_agreement']*100:5.2f}%"

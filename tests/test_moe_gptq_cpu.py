@@ -155,6 +155,12 @@ def test_gemma4_scoreboard_gptq_beats_rtn_on_every_domain(gemma):
         assert res["results"]["V2_GPTQ_W4A8"][dom]["kl"] < 1.5 * rtn
         # activation rounding makes the W4A8 arm differ from W4A16; equal values would mean the experts skipped it
         assert res["results"]["V2_GPTQ_W4A8"][dom]["kl"] != res["results"]["V2_GPTQ_W4A16"][dom]["kl"]
+        # V2_GPTQ_AUTO matches live HF_INT4_G16_MODE=auto on MoE: dense W4A8 + experts W4A16
+        assert "V2_GPTQ_AUTO" in res["results"]
+        auto_kl = res["results"]["V2_GPTQ_AUTO"][dom]["kl"]
+        assert math.isfinite(auto_kl) and auto_kl < 1.5 * rtn
+        assert auto_kl != res["results"]["V2_GPTQ_W4A8"][dom]["kl"]
+        assert auto_kl != res["results"]["V2_GPTQ_W4A16"][dom]["kl"]
 
 
 def test_gemma4_cold_experts_are_rtn_and_the_rest_are_guarded_gptq(gemma):
