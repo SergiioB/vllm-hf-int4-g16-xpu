@@ -36,6 +36,7 @@ import torch
 
 SEQ_LEN = 512
 N_PER_DOMAIN = 256
+CHAT_WRAPPER_PROMPT = "Write out the following document."
 CODE_EVAL = ("difflib.py", "inspect.py", "argparse.py")
 
 
@@ -47,6 +48,26 @@ def row_prefix(tok) -> list[int]:
     so the prefix changes the context of every row, not the number of scored tokens.
     """
     return [] if tok.bos_token_id is None else [int(tok.bos_token_id)]
+
+
+def chat_wrapper_prefix(tok, prompt: str = CHAT_WRAPPER_PROMPT, seq_len: int = SEQ_LEN) -> list[int]:
+    """Chat-template turn prefix for instruction-tuned checkpoints (e.g. Gemma-4 -it).
+
+    Renders a single user turn with ``add_generation_prompt=True`` so every prose/code row enters
+    the model turn in-distribution, starting with BOS once when the tokenizer defines one.
+    """
+    if not getattr(tok, "chat_template", None):
+        raise ValueError("the tokenizer has no chat_template; --chat-template needs one")
+    text = tok.apply_chat_template(
+        [{"role": "user", "content": prompt}], tokenize=False, add_generation_prompt=True
+    )
+    ids = list(tok.encode(text, add_special_tokens=False))
+    bos = row_prefix(tok)
+    if bos and ids[: len(bos)] != bos:
+        ids = bos + ids
+    if not ids or len(ids) >= seq_len // 2:
+        raise ValueError(f"chat wrapper prefix length {len(ids)} is invalid for seq_len={seq_len}")
+    return ids
 
 
 def chunk_rows(ids: list[int], prefix: list[int], seq_len: int = SEQ_LEN) -> list[list[int]]:
@@ -89,6 +110,17 @@ def read_chat_prompts(path: str) -> list[list[dict]]:
     return conversations
 
 
+def _render_conversation(tok, messages: list[dict]) -> str:
+    """Render one conversation, keeping the generation-prompt turn header before the final assistant reply."""
+    if len(messages) >= 2 and messages[-1].get("role") == "assistant":
+        try:
+            prompt = tok.apply_chat_template(messages[:-1], tokenize=False, add_generation_prompt=True)
+            return prompt + messages[-1]["content"]
+        except TypeError:
+            pass
+    return tok.apply_chat_template(messages, tokenize=False)
+
+
 def build_chat_eval_rows(tok, conversations: list[list[dict]], n_rows: int, seq_len: int = SEQ_LEN) -> list[list[int]]:
     """``n_rows`` rows of ``seq_len`` tokens of rendered conversations; each row starts at a conversation boundary."""
     if not getattr(tok, "chat_template", None):
@@ -96,8 +128,11 @@ def build_chat_eval_rows(tok, conversations: list[list[dict]], n_rows: int, seq_
     prefix = row_prefix(tok)
     rows, cur = [], []
     for messages in conversations:
-        text = tok.apply_chat_template(messages, tokenize=False)
-        cur += list(tok.encode(text, add_special_tokens=False))
+        text = _render_conversation(tok, messages)
+        ids = list(tok.encode(text, add_special_tokens=False))
+        if cur and prefix and ids[: len(prefix)] == prefix:
+            ids = ids[len(prefix) :]
+        cur += ids
         if prefix and cur[: len(prefix)] != prefix:
             cur = prefix + cur
         if len(cur) >= seq_len:
@@ -117,7 +152,10 @@ def build_chat_eval(tok_dir: str, corpus_path: str, prompts: str, out_path: str,
     tok = AutoTokenizer.from_pretrained(tok_dir)
     corpus = torch.load(corpus_path, map_location="cpu", weights_only=True)
     rows = build_chat_eval_rows(tok, read_chat_prompts(prompts), n_rows)
-    shared = ngrams(rows) & ngrams(corpus["cal_rows"])
+    cal_meta = corpus.get("meta", {})
+    cal_start = int(cal_meta.get("eval_start_pos", 0)) if cal_meta.get("chat_template_wrapped") else 0
+    cal_for_overlap = [r[cal_start:] for r in corpus["cal_rows"]] if cal_start else corpus["cal_rows"]
+    shared = ngrams(rows) & ngrams(cal_for_overlap)
     if shared:
         raise ValueError(f"the chat eval rows share {len(shared)} 6-grams with the calibration rows; change the prompts")
     meta = {"tokenizer_dir": Path(tok_dir).name, "seq_len": SEQ_LEN, "n_rows": n_rows,
@@ -139,7 +177,7 @@ def find_parquet(wt2_dir: str, split: str) -> str:
     return str(found[0])
 
 
-def build(tok_dir: str, out_path: str, wt2_dir: str):
+def build(tok_dir: str, out_path: str, wt2_dir: str, chat_template: bool = False):
     import pyarrow.parquet as pq
     from transformers import AutoTokenizer
 
@@ -154,13 +192,14 @@ def build(tok_dir: str, out_path: str, wt2_dir: str):
     def txt_parquet(p):
         return "\n".join(x for x in pq.read_table(p)["text"].to_pylist() if x and x.strip())
 
-    prefix = row_prefix(tok)
+    prefix = chat_wrapper_prefix(tok) if chat_template else row_prefix(tok)
+    content_start = len(prefix) if chat_template else 0
     wt_eval = chunk_rows(tok.encode(txt_parquet(WT2_TEST), add_special_tokens=False), prefix)[:4]
     code_txt = "\n\n".join((stdlib / f).read_text(errors="ignore") for f in CODE_EVAL)
     code_eval = chunk_rows(tok.encode(code_txt, add_special_tokens=False), prefix)[:4]
     if len(wt_eval) != 4 or len(code_eval) != 4:
         raise ValueError(f"an eval source is shorter than 4 x {SEQ_LEN} tokens")
-    eval_grams = ngrams(wt_eval + code_eval)
+    eval_grams = ngrams([r[content_start:] for r in wt_eval + code_eval])
 
     # Prose: strided over the whole WT2 train split (Exp 19 Pilot 1 recipe).
     wt_train = chunk_rows(tok.encode(txt_parquet(WT2_TRAIN), add_special_tokens=False), prefix)
@@ -174,7 +213,7 @@ def build(tok_dir: str, out_path: str, wt2_dir: str):
             continue
         used.add(j)
         row = wt_train[j]
-        if not overlaps(row, eval_grams):
+        if not overlaps(row[content_start:], eval_grams):
             prose.append(row)
     if len(prose) != N_PER_DOMAIN:
         raise ValueError(f"found {len(prose)} prose rows without eval overlap, need {N_PER_DOMAIN}")
@@ -194,7 +233,7 @@ def build(tok_dir: str, out_path: str, wt2_dir: str):
         for row in chunk_rows(tok.encode(txt, add_special_tokens=False), prefix):
             if added == 2 or len(code) == N_PER_DOMAIN:
                 break
-            if not overlaps(row, eval_grams):
+            if not overlaps(row[content_start:], eval_grams):
                 code.append(row)
                 added += 1
         if added:
@@ -203,13 +242,22 @@ def build(tok_dir: str, out_path: str, wt2_dir: str):
         raise ValueError(f"found {len(code)} stdlib code rows, need {N_PER_DOMAIN}")
 
     cal = [r for pair in zip(prose, code) for r in pair]  # even = prose, odd = code
-    if any(overlaps(r, eval_grams) for r in cal):
+    if any(overlaps(r[content_start:], eval_grams) for r in cal):
         raise ValueError("a calibration row shares a 6-gram with an eval set")
+    chat_meta = {}
+    if chat_template:
+        chat_meta = {
+            "chat_template_wrapped": True,
+            "chat_wrapper_prompt": CHAT_WRAPPER_PROMPT,
+            "chat_template_sha256": hashlib.sha256(json.dumps(tok.chat_template, sort_keys=True).encode()).hexdigest(),
+            "eval_start_pos": len(prefix),
+        }
     meta = {
         "tokenizer_dir": Path(tok_dir).name,
         "tokenizer_class": type(tok).__name__,
         "seq_len": SEQ_LEN,
         "row_prefix_ids": prefix,
+        **chat_meta,
         "n_seqs_total": len(cal),
         "non_pos0_tokens_total": len(cal) * (SEQ_LEN - 1),
         "cal_sha256": sha256_ids(cal),
@@ -235,6 +283,8 @@ def main(argv=None):
     ap.add_argument("--chat-prompts", help="jsonl of conversations: write the standalone chat eval file instead")
     ap.add_argument("--corpus", help="with --chat-prompts: the corpus.pt whose calibration rows the chat rows must avoid")
     ap.add_argument("--chat-rows", type=int, default=8, help="with --chat-prompts: number of 512-token rows")
+    ap.add_argument("--chat-template", action="store_true",
+                    help="wrap each prose/code row with the tokenizer's chat_template (for -it checkpoints such as Gemma-4)")
     args = ap.parse_args(argv)
     if args.chat_prompts:
         if not args.corpus:
@@ -242,7 +292,7 @@ def main(argv=None):
         return build_chat_eval(args.tokenizer_dir, args.corpus, args.chat_prompts, args.out, args.chat_rows)
     if not args.wt2_dir:
         ap.error("--wt2-dir is required to build a corpus")
-    return build(args.tokenizer_dir, args.out, args.wt2_dir)
+    return build(args.tokenizer_dir, args.out, args.wt2_dir, chat_template=args.chat_template)
 
 
 if __name__ == "__main__":

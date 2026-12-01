@@ -19,7 +19,7 @@ import urllib.request
 import torch
 
 
-def served_nll(base, model, row):
+def served_nll(base, model, row, eval_start=1):
     body = {"model": model, "prompt": row, "max_tokens": 1, "temperature": 0.0, "prompt_logprobs": 1}
     req = urllib.request.Request(base + "/v1/completions", data=json.dumps(body).encode(),
                                  headers={"Content-Type": "application/json"})
@@ -28,7 +28,7 @@ def served_nll(base, model, row):
     if len(plp) != len(row) or plp[0] is not None:
         raise SystemExit(f"unexpected prompt_logprobs shape: {len(plp)} for {len(row)} tokens")
     out = []
-    for pos in range(1, len(row)):
+    for pos in range(eval_start, len(row)):
         entry = plp[pos].get(str(row[pos]))
         if entry is None:
             raise SystemExit(f"position {pos}: actual token {row[pos]} missing from prompt_logprobs")
@@ -47,10 +47,11 @@ def main():
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
     corpus = torch.load(a.corpus, map_location="cpu", weights_only=True)
+    eval_start = int(corpus.get("meta", {}).get("eval_start_pos", 1))
     offline = json.load(open(a.kl))["results"]
-    report, ok = {"arm": a.arm, "tol": a.tol}, True
+    report, ok = {"arm": a.arm, "tol": a.tol, "eval_start_pos": eval_start}, True
     for dom, key in (("wt2", "wt_eval_rows"), ("code", "code_eval_rows")):
-        nll = [x for row in corpus[key] for x in served_nll(a.base, a.model, list(map(int, row)))]
+        nll = [x for row in corpus[key] for x in served_nll(a.base, a.model, list(map(int, row)), eval_start=eval_start)]
         ppl = math.exp(sum(nll) / len(nll))
         ref = offline[a.arm][dom]["ppl"]
         rel = abs(ppl - ref) / ref

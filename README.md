@@ -115,7 +115,8 @@ BF16=/path/to/model-bf16 WT2=/path/to/wikitext-2-raw-v1 WORK=/path/to/workdir   
 
 # 1. Corpus: 256 prose + 256 code rows of 512 tokens, 4 + 4 held-out eval windows, no shared 6-grams.
 #    CPU only. The code rows come from the interpreter's standard library: use the pinned image's Python.
-python3 build_gptq_corpus.py "$BF16" "$WORK/corpus.pt" --wt2-dir "$WT2"
+#    Pass --chat-template for instruction-tuned checkpoints (such as Gemma-4 -it) whose raw-text PPL is off-distribution.
+python3 build_gptq_corpus.py "$BF16" "$WORK/corpus.pt" --wt2-dir "$WT2" [--chat-template]
 
 # 2. Solve. Writes $WORK/stage/v2_gptq_layers/layer_*.safetensors and v2_gptq_kl.json. Resumable: rerun the same line.
 python3 quantize_gptq.py --bf16-dir "$BF16" --stage-dir "$WORK/stage" --corpus "$WORK/corpus.pt"
@@ -132,7 +133,7 @@ python3 tools/served_ppl_check.py --base http://127.0.0.1:8091 --corpus "$WORK/c
   --kl "$WORK/stage/v2_gptq_kl.json" --arm V2_GPTQ_W4A16 --out "$WORK/served_ppl.json"
 ```
 
-`v2_gptq_kl.json` scores four arms against the BF16 model on the 8 held-out windows (2 x 2,044 predicted tokens): `RTN_W4A16`, `V2_GPTQ_W4A16`, `V2_GPTQ_W4A8` and the BF16 reference, with KL, perplexity, top-1 agreement and a paired block-bootstrap interval. Use `--arm V2_GPTQ_W4A8` when serving with `HF_INT4_G16_MODE=auto` (prefill then runs W4A8). Token ids depend on the tokenizer, so KL numbers compare only within one model family.
+`v2_gptq_kl.json` scores `RTN_W4A16`, `V2_GPTQ_W4A16`, `V2_GPTQ_W4A8` and the BF16 reference (plus `V2_GPTQ_AUTO` on MoE models: dense W4A8 + experts W4A16, matching live `HF_INT4_G16_MODE=auto` serving) with KL, perplexity, top-1 agreement and paired 32-token block-bootstrap intervals. For `served_ppl_check.py` under `HF_INT4_G16_MODE=auto`, pass `--arm V2_GPTQ_W4A8` on dense models and `--arm V2_GPTQ_AUTO` on MoE models. Token ids depend on the tokenizer, so KL numbers compare only within one model family.
 
 What has been run for this path: a tiny random Llama and a tiny random Qwen3.5 model end to end on CPU (corpus, solve, export, manifest; `tests/test_gptq_family_cpu.py`), and the solve is bit-identical to the research script it was packaged from (layer files, KL scoreboard and per-token KL on the tiny Llama). Tiny random Gemma-4, OLMoE, Qwen3-MoE and Qwen3.5-MoE models end to end on CPU (`tests/test_moe_gptq_cpu.py`): solve, `hf_int4_g16/2` export, manifest and the standalone verifier; the BF16 reference stream equals a plain transformers forward of the whole model (Gemma-4 and OLMoE). Not run: any real model through this packaged path, any real MoE model, the GPU solve of this packaged version, and a served run of its output. Nanbeige4.3-33B (`K = 22016` in `down_proj`, which the native kernels now accept) is the first planned real family; no number for it exists yet.
 
