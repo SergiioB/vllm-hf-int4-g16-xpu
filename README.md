@@ -1,6 +1,7 @@
 # hf-int4-g16-xpu
 
 > **Full Technical Report (12-family study, BiasCorr, KV compression, & live `v0.4.1` Dense + MoE serving):** [`docs/TECHNICAL-REPORT.md`](docs/TECHNICAL-REPORT.md)
+> **Have an Arc Pro B50 / B60 / B65 / B70 (or 4×/8× rig)?** Help expand hardware coverage and submit a PR via [`docs/COMMUNITY-TESTING.md`](docs/COMMUNITY-TESTING.md) and [`community-reports/TEMPLATE.md`](community-reports/TEMPLATE.md).
 
 An out-of-tree vLLM quantization plugin for `HF-INT4-G16` (`Had128NoPerm`) weights on Intel Arc Pro B70 (`bmg_g31`, Xe2). It includes the BF16 converter, Triton and native Level Zero kernels, and the tests. It is a community plugin and is not part of upstream vLLM.
 

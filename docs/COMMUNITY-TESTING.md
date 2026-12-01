@@ -1,0 +1,92 @@
+# Community Hardware Testing Guide (Arc Pro B50 / B60 / B65 / B70 & Multi-GPU)
+
+All official measurements in this repository were run on **one host with 2× Intel Arc Pro B70 (`BMG-G31`)**. That leaves huge, high-impact hardware configurations untested:
+
+- **Arc Pro B60 (24 GB, `BMG-G21`)** — single card & multi-card (`Gemma-4-26B-A4B-it` ~15 GB weights and `Qwen3.8-27B` fit on 1× 24 GB!)
+- **Arc Pro B65 / B50 (16 GB, `BMG-G21`)** & consumer **Arc B580 / B570** — smaller models (`8B–14B` dense, `Gemma-4-E4B`, `Granite-4.0-h-tiny`) or multi-card
+- **4× / 8× Arc Pro B70 (`BMG-G31`)** — dense `TP=2/4/8`, high-concurrency batching, and large models
+- **Independent 1× B70 reproductions** — confirming stranger reproducibility on different hosts, kernels, and Linux distributions
+
+**Negative results, OOMs, driver quirks, and partial runs are just as valuable as passes.** Open a PR into [`community-reports/`](../community-reports/README.md) (or open a [Community Hardware Report issue](https://github.com/SergiioB/vllm-hf-int4-g16-xpu/issues/new?template=community-hardware-report.md)) and we will review and merge it into the hardware compatibility table.
+
+---
+
+## Quick 10-Minute Verification Flow
+
+### 1. Start the pinned stock vLLM XPU container
+
+```bash
+IMG="vllm/vllm-openai-xpu:v0.31.0@sha256:95ac815038c4b3537b173798bfe3b89bdf525a52bd653cd14d4deb01f1062be7"
+docker run --rm -it --device /dev/dri --ipc=host --network host \
+  --entrypoint bash "$IMG"
+```
+
+### 2. Clone & install the plugin (`--no-deps`)
+
+```bash
+git clone https://github.com/SergiioB/vllm-hf-int4-g16-xpu.git
+cd vllm-hf-int4-g16-xpu
+pip install --no-deps --no-build-isolation -e .
+```
+
+### 3. Rebuild native zebins ONLY if your GPU is `BMG-G21` (B50 / B60 / B580 / B570)
+
+The shipped `.bin` files in `v0.4.1` are AOT-compiled for `bmg_g31` (Arc Pro B70). On any `BMG-G21` Xe2 card (B50 / B60 / B580 / B570), rebuild the native kernels in ~20 seconds with one command:
+
+```bash
+HF_INT4_G16_OCLOC_DEVICE=bmg_g21 bash hf_int4_g16_xpu/native/build_kernels.sh
+```
+
+*(If you have an Arc Pro B65 or another Xe2 SKU, check your device target via `clinfo` / `ocloc` and pass it in `HF_INT4_G16_OCLOC_DEVICE`. You can also test the JIT fallback with `HF_INT4_G16_BACKEND=triton`.)*
+
+### 4. Run the GPU test suite (fastest high-signal report!)
+
+```bash
+python3 -m pytest tests/ -q
+```
+
+Record the final summary line (e.g., `970 passed, 1 skipped in ...s`) and any failing test names.
+
+### 5. Optional: Live serve & speed check
+
+**1× B60 (24 GB) or 1× B70 (32 GB) — Gemma-4-26B-A4B-it MoE (`~15 GB` weights):**
+```bash
+HF_INT4_G16_BACKEND=native HF_INT4_G16_MODE=auto vllm serve \
+  SergiioB/gemma-4-26B-A4B-it-HF-INT4-G16-GPTQ \
+  --max-model-len 32768 --max-num-seqs 4 --gpu-memory-utilization 0.90 \
+  --kv-cache-dtype auto --trust-remote-code \
+  --enable-auto-tool-choice --tool-call-parser gemma4
+```
+*(Always use `--kv-cache-dtype auto` on Gemma-4 — `fp8` KV is `2.4×` slower at 8K on vLLM XPU! On a 24 GB B60, lower `--max-model-len` to `16384` if needed.)*
+
+**1× B70 (32 GB) — Dense models:**
+- `SergiioB/Qwen3.8-27B-HF-INT4-G16-GPTQ` (`--kv-cache-dtype fp8`)
+- `SergiioB/Nanbeige4.3-33B-HF-INT4-G16-GPTQ` (`--kv-cache-dtype fp8`)
+
+**Multi-card dense TP=2 / TP=4 / TP=8:**
+- Note that `HF_INT4_G16_BACKEND=native` currently fails vLLM TP=2 profiling at `M=2048` (native W4A16 coverage ends at `M=8`). Try `HF_INT4_G16_BACKEND=auto` (or `triton`) and report exact startup logs, decode/prefill tok/s, and any NCCL/XCCL errors!
+
+---
+
+## How to Submit Your Findings (PR or Issue)
+
+### Option A — Pull Request (Preferred)
+1. Copy [`community-reports/TEMPLATE.md`](../community-reports/TEMPLATE.md) to:
+   ```text
+   community-reports/YYYY-MM-DD-<gpu-slug>-<your-github-handle>.md
+   ```
+   Example: `community-reports/2026-12-02-1xb60-alice.md` or `community-reports/2026-12-03-4xb70-bob.md`.
+2. Fill in the short structured fields (hardware, kernel/driver, plugin commit, commands, pytest result, serving/speed numbers, issues encountered).
+3. Strip any private hostnames, local IPs, or personal directory paths.
+4. Open a PR — we will review it, link it in [`community-reports/README.md`](../community-reports/README.md), and fold verified hardware findings into the next release!
+
+### Option B — One-Click GitHub Issue (No Git Required)
+Open a [Community Hardware Report](https://github.com/SergiioB/vllm-hf-int4-g16-xpu/issues/new?template=community-hardware-report.md) and paste your output directly.
+
+---
+
+## Reporting Rules (Keeping the Data Honest)
+
+1. **No speed number without its shape:** Always include GPU model & count, power cap (if set), image digest/tag, plugin commit, model repo & revision, KV dtype, context depth, concurrency, and cold vs warm prefix cache.
+2. **Report failures verbatim:** Crashes, `zeModuleCreate` errors, OOM limits, or slowdowns are gold — paste the exact traceback or log tail.
+3. **Never paste secrets or private host paths:** Sanitize `/home/<user>/...`, private IPs, and tokens before committing.

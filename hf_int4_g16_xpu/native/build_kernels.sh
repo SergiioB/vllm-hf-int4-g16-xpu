@@ -6,6 +6,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 SRC=hf_int4_kernels.cl
+OCLOC_DEVICE="${HF_INT4_G16_OCLOC_DEVICE:-bmg_g31}"
 OUTDIR=build
 BIN=hf_int4_kernels_bmg.bin
 DECODE_BIN=hf_int4_kernels_decode128_bmg.bin
@@ -13,7 +14,7 @@ mkdir -p "$OUTDIR"
 rm -f "$OUTDIR/hf_int4_kernels_bmg.bin" "$OUTDIR/hf_int4_kernels_bmg.spv" "$OUTDIR/hf_int4_kernels_decode128_bmg.bin" "$OUTDIR/hf_int4_kernels_decode128_bmg.spv" "$OUTDIR/ocloc.log" "$OUTDIR/ocloc_decode128.log"
 ocloc compile \
   -file "$SRC" \
-  -device bmg_g31 \
+  -device "$OCLOC_DEVICE" \
   -64 \
   --format zebin \
   -output hf_int4_kernels_bmg \
@@ -23,7 +24,7 @@ ocloc compile \
   >"$OUTDIR/ocloc.log" 2>&1
 ocloc compile \
   -file "$SRC" \
-  -device bmg_g31 \
+  -device "$OCLOC_DEVICE" \
   -64 \
   --format zebin \
   -output hf_int4_kernels_decode128_bmg \
@@ -75,7 +76,7 @@ meta = {
     'binary_sha256': hashlib.sha256(data).hexdigest(),
     'binary_bytes': len(data),
     'build_options': '-cl-std=CL3.0 -cl-mad-enable -cl-intel-256-GRF-per-thread',
-    'device': 'bmg_g31',
+    'device': os.environ.get('HF_INT4_G16_OCLOC_DEVICE', 'bmg_g31'),
     'kernel_count': len(names),
     'exported_kernels': sorted(names),
     'grf_count_min': min(grfs) if grfs else None,
