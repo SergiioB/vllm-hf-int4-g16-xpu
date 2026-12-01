@@ -557,6 +557,7 @@ def test_chat_eval_file_is_checked_for_digest_shape_and_calibration_overlap(tmp_
 
 class FakeChatTokenizer:
     chat_template = "{fake}"
+    bos_token_id = 1  # the template starts every conversation with BOS
 
     def apply_chat_template(self, messages, tokenize=False):
         assert tokenize is False

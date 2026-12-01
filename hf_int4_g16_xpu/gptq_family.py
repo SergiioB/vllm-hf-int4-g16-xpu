@@ -705,6 +705,29 @@ def check_packed_coverage(layer_dir: Path, plan: dict, quant_sources: list) -> i
     return len(found)
 
 
+def tokenizer_row_prefix(model_dir: str) -> list[int] | None:
+    """The row prefix the model's tokenizer requires (``gptq_corpus.row_prefix``), or None without tokenizer files."""
+    if not Path(model_dir, "tokenizer_config.json").exists():
+        return None
+    from transformers import AutoTokenizer
+
+    return gptq_corpus.row_prefix(AutoTokenizer.from_pretrained(model_dir))
+
+
+def check_row_prefix(prefix: list[int], row_sets: dict[str, list]) -> None:
+    """Refuse calibration or eval rows that do not start with the tokenizer's BOS prefix.
+
+    A Gemma corpus built without BOS calibrates and scores the model out of distribution
+    (BF16 WikiText-2 perplexity in the hundreds), so its KL and perplexity numbers mean nothing.
+    """
+    n = len(prefix)
+    missing = {name: sum(1 for r in rows if [int(x) for x in r[:n]] != prefix) for name, rows in row_sets.items()}
+    missing = {name: k for name, k in missing.items() if k}
+    if missing:
+        raise ValueError(f"rows without the tokenizer's BOS prefix {prefix}: {missing}; "
+                         "rebuild the corpus and chat eval file with build_gptq_corpus.py from v0.4.1 or later")
+
+
 def read_eval_rows(corpus: dict, meta: dict, chat_eval: str | None) -> tuple[dict[str, list], dict]:
     """Eval rows by domain, checked against their digests: wt2 and code from the corpus, ood_chat from ``chat_eval``.
 
@@ -775,6 +798,9 @@ def main(argv=None):
         raise ValueError("corpus cal rows do not match meta cal_sha256: tampered or mixed corpus file")
     if meta["overlap_wt2_eval_6gram"] != 0 or meta["overlap_code_eval_6gram"] != 0:
         raise ValueError("corpus meta reports 6-gram overlap between calibration and evaluation text")
+    prefix = tokenizer_row_prefix(BF16_DIR)
+    if prefix is not None:
+        check_row_prefix(prefix, {"cal": cal_rows, **eval_rows})
 
     BF = ShardReader(BF16_DIR, max_open=2)
     config_bytes = Path(BF16_DIR, "config.json").read_bytes()
