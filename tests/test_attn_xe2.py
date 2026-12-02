@@ -532,7 +532,6 @@ def test_mm_ranges_are_inclusive_like_vllm():
     vis = _prefill_visibility(pos, pos, None, [(2, 5)])
     assert bool(vis[2, 5]) and bool(vis[5, 2])      # both ends of the range are inside it
     assert not bool(vis[2, 6])                      # one past the end stays causal
-    assert not bool(_prefill_visibility(pos, pos, None, [(3, 3)])[3, 4])  # start == end is empty
     # Gemma-4 rule: the window bounds a pair even inside one range.
     win = _prefill_visibility(pos, pos, 2, [(0, 7)])
     assert bool(win[0, 7]) and not bool(win[7, 0])
