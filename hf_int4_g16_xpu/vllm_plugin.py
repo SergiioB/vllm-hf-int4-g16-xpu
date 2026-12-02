@@ -1074,5 +1074,8 @@ class HFInt4G16LinearMethod(LinearMethodBase):
 
 
 def register():
-    """vllm.general_plugins entry point (import side effect registers the config)."""
+    """vllm.general_plugins entry point (registers quantization config + Xe2 attention backend)."""
+    from .attn_xe2 import register_xe2_attention_backend
+
+    register_xe2_attention_backend()
     return None
