@@ -72,6 +72,10 @@ def env_backend() -> str:
     return env_choice(BACKEND_ENV, "auto", {"auto", "native", "triton"})
 
 
+def env_biascorr_mode() -> str:
+    return env_choice("HF_INT4_G16_BIASCORR_MODE", "default", {"default", "off", "neg_zero"})
+
+
 def decode_max_m() -> int:
     """Validated ``HF_INT4_G16_DECODE_MAX_M``: the largest M that ``mode='auto'`` runs as W4A16 decode."""
     return _parse_decode_max_m(os.environ.get(DECODE_MAX_M_ENV))
@@ -185,8 +189,6 @@ def _linear2d_impl(
     m, k, n = _validate_linear_inputs(x, q_pack, u_pack, d_row, signs, bias, bias_corr)
     if had_block not in (0, 64, 128) or (had_block and k % had_block != 0):
         raise ValueError(f"invalid had_block={had_block} for K={k}")
-    if m == 0:
-        return torch.empty((0, n), device=x.device, dtype=x.dtype)
     if mode == FROM_ENV:
         mode = env_linear_mode()
     if backend == FROM_ENV:
@@ -199,6 +201,12 @@ def _linear2d_impl(
         raise ValueError(f"K={k} exceeds the safe W4A8 INT32 accumulation bound {native_l0.NATIVE_K_MAX}")
     if backend not in ("auto", "native", "triton"):
         raise ValueError(f"unknown backend {backend}")
+    # Read per call like mode and backend: a compiled graph must not keep one boot's choice.
+    # off is a true null pointer, not a zero-filled tensor.
+    if bias_corr is not None and env_biascorr_mode() == "off":
+        bias_corr = None
+    if m == 0:
+        return torch.empty((0, n), device=x.device, dtype=x.dtype)
 
     unsupported = _native_unsupported(x, q_pack, u_pack, d_row, signs, n, bias, bias_corr, mode)
     native_ok = unsupported is None
