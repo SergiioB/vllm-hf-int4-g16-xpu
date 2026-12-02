@@ -510,18 +510,17 @@ def _prefill_visibility(
 ) -> torch.Tensor:
     """(qt, kt) mask: causal, plus bidirectional pairs inside one multimodal range, inside the window.
 
-    vLLM's ``mm_req_doc_ranges`` are inclusive ``(start, end)`` pairs, valid when ``start < end``
-    (``gpu_model_runner`` builds ``(offset, offset + length - 1)``; the Triton kernel tests
-    ``<= end``).  The window bounds every pair, matching vLLM's Gemma-4 rule
-    (``mm_prefix_clamp_sliding_window``).  For models without that rule vLLM drops ranges wider than
-    the window before they reach a backend, so both rules give the same mask here.
+    vLLM's ``mm_req_doc_ranges`` are inclusive ``(start, end)`` pairs (``gpu_model_runner`` builds
+    ``(offset, offset + length - 1)``; the Triton kernel tests ``<= end``).  A range with
+    ``start >= end`` adds no pair beyond the causal diagonal, so it needs no special case.
+    The window bounds every pair, matching vLLM's Gemma-4 rule
+    (``mm_prefix_clamp_sliding_window``).  For models without that rule vLLM drops ranges wider
+    than the window before they reach a backend, so both rules give the same mask here.
     """
     dist = q_pos[:, None] - k_pos[None, :]
     visible = dist >= 0
     if mm_ranges:
         for lo, hi in mm_ranges:
-            if lo >= hi:
-                continue
             in_q = (q_pos >= lo) & (q_pos <= hi)
             in_k = (k_pos >= lo) & (k_pos <= hi)
             visible = visible | (in_q[:, None] & in_k[None, :])
