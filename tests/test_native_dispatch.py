@@ -275,3 +275,33 @@ def test_compiled_vllm_apply_follows_env_changes_between_replays(stubs, native_a
     compiled(x)
     assert len(graphs) == 1
     assert ran == ["native_w4a8", "native_w4a16_tile", "triton_w4a16"]
+
+
+def test_env_values_are_validated_even_for_an_empty_batch(stubs, monkeypatch):
+    ran, _ = stubs
+    x, qp, up, d, signs = _case(16, 128)
+    empty = x[:0]
+    monkeypatch.setenv("HF_INT4_G16_MODE", "fp4")
+    with pytest.raises(ValueError, match="HF_INT4_G16_MODE"):
+        ops.hf_int4_g16_linear(empty, qp, up, d, signs, backend=ops.FROM_ENV, mode=ops.FROM_ENV)
+    monkeypatch.setenv("HF_INT4_G16_MODE", "auto")
+    monkeypatch.setenv("HF_INT4_G16_BACKEND", " NATIVE ")
+    assert ops.env_backend() == "native"
+    monkeypatch.setenv("HF_INT4_G16_BACKEND", "bogus")
+    with pytest.raises(ValueError, match="HF_INT4_G16_BACKEND"):
+        ops.hf_int4_g16_linear(empty, qp, up, d, signs, backend=ops.FROM_ENV, mode=ops.FROM_ENV)
+    assert ran == []
+
+
+def test_biascorr_off_is_read_per_call(monkeypatch):
+    """HF_INT4_G16_BIASCORR_MODE=off drops bias_corr inside the op, so a compiled graph that holds the
+    tensor still follows the env of the current boot."""
+    seen = []
+    monkeypatch.setattr(ops.tk, "w4a16_linear",
+                        lambda x, *a, **k: seen.append(a[5] is not None) or torch.zeros((x.shape[0], 16), dtype=x.dtype))
+    x, qp, up, d, signs = _case(2, 128)
+    bc = torch.zeros(16)
+    for mode in ("default", "off", "neg_zero"):
+        monkeypatch.setenv("HF_INT4_G16_BIASCORR_MODE", mode)
+        ops.hf_int4_g16_linear(x, qp, up, d, signs, bias_corr=bc, backend="triton", mode="w4a16")
+    assert seen == [True, False, True]
