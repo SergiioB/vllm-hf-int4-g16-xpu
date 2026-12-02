@@ -185,6 +185,17 @@ const std::vector<std::pair<const char*, uint32_t>>& required_kernel_abis() {
       {"hf_moe_dpas_tile_bf16", 14},
       {"hf_moe_dpas_tile_f32", 14},
       {"hf_moe_i8_scatter", 7},
+      {"hf_tq_decode_k8v4_d128", 22},
+      {"hf_tq_decode_k8v4_d256", 22},
+      {"hf_tq_decode_k8v4_d512", 22},
+      {"hf_tq_decode_4bit_d128", 24},
+      {"hf_tq_decode_4bit_d256", 24},
+      {"hf_tq_decode_4bit_d512", 24},
+      {"hf_tq_decode_stage2", 12},
+      {"hf_tq_dequant_k8v4_bf16", 13},
+      {"hf_tq_dequant_4bit_bf16", 15},
+      {"hf_tq_row_softmax_bf16", 10},
+      {"hf_tq_lse_merge_bf16", 9},
   };
   return specs;
 }
@@ -1197,6 +1208,319 @@ torch::Tensor moe_dpas_grouped(torch::Tensor x, torch::Tensor signs, torch::Tens
   return out;
 }
 
+
+torch::Tensor tq_decode_xmx(
+    torch::Tensor query,
+    torch::Tensor kv_cache,
+    torch::Tensor block_table,
+    torch::Tensor seq_lens,
+    std::optional<torch::Tensor> centroids,
+    double attn_scale,
+    int64_t num_splits,
+    int64_t sliding_window,
+    double softcap,
+    bool key_fp8,
+    bool norm_correction,
+    int64_t out_dtype_code,
+    const std::string& binpath
+) {
+  TORCH_CHECK(query.dim() == 3 && query.is_xpu() && query.is_contiguous(),
+              "tq_decode_xmx requires contiguous rank-3 XPU query [B, Hq, D]");
+  int q_dtype = -1;
+  if (query.scalar_type() == at::kBFloat16) q_dtype = 0;
+  else if (query.scalar_type() == at::kHalf) q_dtype = 1;
+  else if (query.scalar_type() == at::kFloat) q_dtype = 2;
+  else TORCH_CHECK(false, "tq_decode_xmx query must be bf16, fp16, or fp32");
+
+  TORCH_CHECK(kv_cache.dim() == 4 && kv_cache.is_xpu() && kv_cache.scalar_type() == at::kByte &&
+                  kv_cache.stride(3) == 1,
+              "tq_decode_xmx kv_cache must be 4D uint8 XPU with contiguous slot dim");
+  TORCH_CHECK(block_table.dim() == 2 && block_table.is_xpu() && block_table.scalar_type() == at::kInt &&
+                  block_table.is_contiguous(),
+              "tq_decode_xmx block_table must be contiguous rank-2 int32 XPU");
+  TORCH_CHECK(seq_lens.dim() == 1 && seq_lens.is_xpu() && seq_lens.scalar_type() == at::kInt &&
+                  seq_lens.is_contiguous(),
+              "tq_decode_xmx seq_lens must be contiguous rank-1 int32 XPU");
+  check_same_device(query, kv_cache, "kv_cache");
+  check_same_device(query, block_table, "block_table");
+  check_same_device(query, seq_lens, "seq_lens");
+
+  const int64_t B = query.size(0), Hq = query.size(1), D = query.size(2);
+  const int64_t block_size = kv_cache.size(1), Hk = kv_cache.size(2);
+  TORCH_CHECK(D == 128 || D == 256 || D == 512, "tq_decode_xmx supports D in {128,256,512}, got ", D);
+  TORCH_CHECK(Hk > 0 && Hq % Hk == 0, "Hq must be a positive multiple of Hk");
+  const int64_t G = Hq / Hk;
+  TORCH_CHECK(G >= 1 && G <= 16, "tq_decode_xmx supports G in [1..16], got ", G);
+  TORCH_CHECK(num_splits >= 1 && num_splits <= 256, "invalid num_splits ", num_splits);
+  TORCH_CHECK(block_table.size(0) == B && seq_lens.size(0) == B, "batch size mismatch");
+  const int64_t align = key_fp8 ? 4 : 2;
+  TORCH_CHECK(reinterpret_cast<uintptr_t>(kv_cache.data_ptr()) % align == 0 &&
+                  kv_cache.stride(0) % align == 0 && kv_cache.stride(1) % align == 0 &&
+                  kv_cache.stride(2) % align == 0,
+              "kv_cache base/strides must be ", align, "-byte aligned");
+  const float* centp = nullptr;
+  if (!key_fp8) {
+    TORCH_CHECK(centroids.has_value() && centroids->defined() && centroids->is_xpu() &&
+                    centroids->scalar_type() == at::kFloat && centroids->is_contiguous() &&
+                    centroids->numel() == 16,
+                "4bit_nc requires contiguous fp32 centroids[16]");
+    check_same_device(query, *centroids, "centroids");
+    centp = reinterpret_cast<const float*>(centroids->data_ptr());
+  }
+
+  const c10::DeviceGuard guard(query.device());
+  const int device_index = query.get_device();
+  auto& st = state_for(device_index, binpath);
+  sycl::queue& que = current_queue(device_index);
+
+  auto out_scalar = (out_dtype_code == 1) ? at::kHalf : at::kBFloat16;
+  auto out = torch::empty({B, Hq, D}, query.options().dtype(out_scalar));
+  if (B == 0) return out;
+
+  auto mid_o = torch::empty({B, Hq, num_splits, D + 1}, query.options().dtype(at::kFloat));
+  for (const auto* t : {&query, &kv_cache, &block_table, &seq_lens, &mid_o}) {
+    record_input_stream(*t, device_index);
+  }
+  record_optional_stream(centroids, device_index);
+
+  const int nsg = (int)(D / 64);
+  const int64_t num_gt = (G + 7) / 8;
+  const int64_t s_qb = query.stride(0), s_qh = query.stride(1);
+  const int64_t s_cb = kv_cache.stride(0), s_cp = kv_cache.stride(1), s_ch = kv_cache.stride(2);
+  const int64_t s_bt = block_table.stride(0);
+  const int64_t s_mb = mid_o.stride(0), s_mh = mid_o.stride(1), s_ms = mid_o.stride(2);
+  const int hk32 = (int)Hk, g32 = (int)G, bs32 = (int)block_size, ns32 = (int)num_splits;
+  const int win32 = (int)(sliding_window > 0 ? sliding_window : 0);
+  const float scale_f = (float)attn_scale, sc_f = (float)softcap;
+  const void* qp = query.data_ptr();
+  const void* kvp = kv_cache.data_ptr();
+  const void* btp = block_table.data_ptr();
+  const void* slp = seq_lens.data_ptr();
+  const void* mop = mid_o.data_ptr();
+  const void* outp = out.data_ptr();
+
+  if (key_fp8) {
+    const std::string kname = "hf_tq_decode_k8v4_d" + std::to_string(D);
+    const auto& k1 = kernel_obj(st, que.get_context(), kname, 22);
+    submit_nd(que, k1, (size_t)num_splits, (size_t)(B * Hk * num_gt), (size_t)(nsg * 16),
+              [&](sycl::handler& h) {
+                set_ptr_arg(h, 0, qp);
+                set_ptr_arg(h, 1, kvp);
+                set_ptr_arg(h, 2, btp);
+                set_ptr_arg(h, 3, slp);
+                set_ptr_arg(h, 4, mop);
+                h.set_arg(5, s_qb); h.set_arg(6, s_qh);
+                h.set_arg(7, s_cb); h.set_arg(8, s_cp); h.set_arg(9, s_ch);
+                h.set_arg(10, s_bt);
+                h.set_arg(11, s_mb); h.set_arg(12, s_mh); h.set_arg(13, s_ms);
+                h.set_arg(14, hk32); h.set_arg(15, g32); h.set_arg(16, bs32); h.set_arg(17, ns32);
+                h.set_arg(18, win32); h.set_arg(19, scale_f); h.set_arg(20, sc_f); h.set_arg(21, q_dtype);
+              });
+  } else {
+    const std::string kname = "hf_tq_decode_4bit_d" + std::to_string(D);
+    const auto& k1 = kernel_obj(st, que.get_context(), kname, 24);
+    const int nc32 = norm_correction ? 1 : 0;
+    submit_nd(que, k1, (size_t)num_splits, (size_t)(B * Hk * num_gt), (size_t)(nsg * 16),
+              [&](sycl::handler& h) {
+                set_ptr_arg(h, 0, qp);
+                set_ptr_arg(h, 1, kvp);
+                set_ptr_arg(h, 2, btp);
+                set_ptr_arg(h, 3, slp);
+                set_ptr_arg(h, 4, centp);
+                set_ptr_arg(h, 5, mop);
+                h.set_arg(6, s_qb); h.set_arg(7, s_qh);
+                h.set_arg(8, s_cb); h.set_arg(9, s_cp); h.set_arg(10, s_ch);
+                h.set_arg(11, s_bt);
+                h.set_arg(12, s_mb); h.set_arg(13, s_mh); h.set_arg(14, s_ms);
+                h.set_arg(15, hk32); h.set_arg(16, g32); h.set_arg(17, bs32); h.set_arg(18, ns32);
+                h.set_arg(19, win32); h.set_arg(20, scale_f); h.set_arg(21, sc_f);
+                h.set_arg(22, q_dtype); h.set_arg(23, nc32);
+              });
+  }
+
+  const auto& k2 = kernel_obj(st, que.get_context(), "hf_tq_decode_stage2", 12);
+  const int b32 = (int)B, hq32 = (int)Hq, d32 = (int)D, od32 = (int)out_dtype_code;
+  submit_nd(que, k2, (size_t)Hq, (size_t)B, 128, [&](sycl::handler& h) {
+    set_ptr_arg(h, 0, mop);
+    set_ptr_arg(h, 1, outp);
+    set_ptr_arg(h, 2, slp);
+    h.set_arg(3, s_mb); h.set_arg(4, s_mh); h.set_arg(5, s_ms);
+    h.set_arg(6, b32); h.set_arg(7, hq32); h.set_arg(8, d32); h.set_arg(9, ns32);
+    h.set_arg(10, win32); h.set_arg(11, od32);
+  });
+  return out;
+}
+
+void tq_dequant_native(
+    torch::Tensor kv_cache,
+    torch::Tensor block_table_row,
+    std::optional<torch::Tensor> centroids,
+    torch::Tensor k_out,
+    torch::Tensor v_out,
+    int64_t n_deq,
+    int64_t blk0,
+    bool key_fp8,
+    bool norm_correction,
+    const std::string& binpath
+) {
+  TORCH_CHECK(kv_cache.dim() == 4 && kv_cache.is_xpu() && kv_cache.scalar_type() == at::kByte &&
+                  kv_cache.stride(3) == 1,
+              "kv_cache must be 4D uint8 XPU");
+  TORCH_CHECK(block_table_row.is_xpu() && block_table_row.scalar_type() == at::kInt &&
+                  block_table_row.is_contiguous(),
+              "block_table_row must be contiguous int32 XPU");
+  TORCH_CHECK(k_out.dim() == 3 && v_out.dim() == 3 && k_out.is_xpu() && v_out.is_xpu() &&
+                  k_out.is_contiguous() && v_out.is_contiguous() && k_out.sizes() == v_out.sizes() &&
+                  k_out.scalar_type() == v_out.scalar_type(),
+              "k_out/v_out must be matching contiguous rank-3 [Hk, n_deq, D] XPU tensors");
+  int out_dtype = -1;
+  if (k_out.scalar_type() == at::kBFloat16) out_dtype = 0;
+  else if (k_out.scalar_type() == at::kHalf) out_dtype = 1;
+  else TORCH_CHECK(false, "tq_dequant_native supports bf16 or fp16 outputs");
+
+  const int64_t Hk = k_out.size(0), D = k_out.size(2);
+  const int64_t block_size = kv_cache.size(1);
+  TORCH_CHECK(k_out.size(1) == n_deq && D % 2 == 0, "n_deq/D mismatch");
+  if (n_deq == 0) return;
+
+  const c10::DeviceGuard guard(kv_cache.device());
+  const int device_index = kv_cache.get_device();
+  auto& st = state_for(device_index, binpath);
+  sycl::queue& que = current_queue(device_index);
+
+  for (const auto* t : {&kv_cache, &block_table_row, &k_out, &v_out}) {
+    record_input_stream(*t, device_index);
+  }
+  record_optional_stream(centroids, device_index);
+
+  const void* kvp = kv_cache.data_ptr();
+  const void* btp = block_table_row.data_ptr();
+  const void* kop = k_out.data_ptr();
+  const void* vop = v_out.data_ptr();
+  const int64_t s_cb = kv_cache.stride(0), s_cp = kv_cache.stride(1), s_ch = kv_cache.stride(2);
+  const int nd32 = (int)n_deq, hk32 = (int)Hk, d32 = (int)D, bs32 = (int)block_size, b032 = (int)blk0;
+
+  if (key_fp8) {
+    const auto& k = kernel_obj(st, que.get_context(), "hf_tq_dequant_k8v4_bf16", 13);
+    submit_nd(que, k, (size_t)n_deq, (size_t)Hk, 64, [&](sycl::handler& h) {
+      set_ptr_arg(h, 0, kvp);
+      set_ptr_arg(h, 1, btp);
+      set_ptr_arg(h, 2, kop);
+      set_ptr_arg(h, 3, vop);
+      h.set_arg(4, s_cb); h.set_arg(5, s_cp); h.set_arg(6, s_ch);
+      h.set_arg(7, nd32); h.set_arg(8, hk32); h.set_arg(9, d32); h.set_arg(10, bs32);
+      h.set_arg(11, b032); h.set_arg(12, out_dtype);
+    });
+  } else {
+    TORCH_CHECK(centroids.has_value() && centroids->defined() && centroids->is_xpu() &&
+                    centroids->scalar_type() == at::kFloat && centroids->is_contiguous() &&
+                    centroids->numel() == 16,
+                "4bit dequant requires centroids[16]");
+    const void* cp = centroids->data_ptr();
+    const int nc32 = norm_correction ? 1 : 0;
+    const auto& k = kernel_obj(st, que.get_context(), "hf_tq_dequant_4bit_bf16", 15);
+    submit_nd(que, k, (size_t)n_deq, (size_t)Hk, 64, [&](sycl::handler& h) {
+      set_ptr_arg(h, 0, kvp);
+      set_ptr_arg(h, 1, btp);
+      set_ptr_arg(h, 2, cp);
+      set_ptr_arg(h, 3, kop);
+      set_ptr_arg(h, 4, vop);
+      h.set_arg(5, s_cb); h.set_arg(6, s_cp); h.set_arg(7, s_ch);
+      h.set_arg(8, nd32); h.set_arg(9, hk32); h.set_arg(10, d32); h.set_arg(11, bs32);
+      h.set_arg(12, b032); h.set_arg(13, nc32); h.set_arg(14, out_dtype);
+    });
+  }
+}
+
+std::tuple<torch::Tensor, torch::Tensor> tq_row_softmax_inplace(
+    torch::Tensor scores, double scale, double softcap,
+    int64_t causal_qt, int64_t causal_base, const std::string& binpath
+) {
+  TORCH_CHECK(scores.is_xpu() && scores.is_contiguous() && scores.dim() >= 2,
+              "scores must be contiguous >=2D XPU");
+  int dtype = -1;
+  if (scores.scalar_type() == at::kBFloat16) dtype = 0;
+  else if (scores.scalar_type() == at::kHalf) dtype = 1;
+  else TORCH_CHECK(false, "scores must be bf16 or fp16");
+
+  const int64_t KT = scores.size(-1);
+  const int64_t R = scores.numel() / KT;
+  const c10::DeviceGuard guard(scores.device());
+  const int device_index = scores.get_device();
+  auto& st = state_for(device_index, binpath);
+  sycl::queue& que = current_queue(device_index);
+
+  auto cm = torch::empty({R}, scores.options().dtype(at::kFloat));
+  auto lc = torch::empty({R}, scores.options().dtype(at::kFloat));
+  if (R == 0 || KT == 0) return {cm, lc};
+  record_input_stream(scores, device_index);
+  record_input_stream(cm, device_index);
+  record_input_stream(lc, device_index);
+  const auto& k = kernel_obj(st, que.get_context(), "hf_tq_row_softmax_bf16", 10);
+  const void* sp = scores.data_ptr();
+  const void* cmp = cm.data_ptr();
+  const void* lcp = lc.data_ptr();
+  const int r32 = (int)R, kt32 = (int)KT;
+  const float sc_f = (float)scale, cap_f = (float)softcap;
+  const int cqt32 = (int)causal_qt, cb32 = (int)causal_base;
+  submit_nd(que, k, (size_t)R, 1, 256, [&](sycl::handler& h) {
+    set_ptr_arg(h, 0, sp);
+    set_ptr_arg(h, 1, cmp);
+    set_ptr_arg(h, 2, lcp);
+    h.set_arg(3, r32); h.set_arg(4, kt32);
+    h.set_arg(5, sc_f); h.set_arg(6, cap_f); h.set_arg(7, dtype);
+    h.set_arg(8, cqt32); h.set_arg(9, cb32);
+  });
+  return {cm, lc};
+}
+
+void tq_lse_merge_inplace(
+    torch::Tensor oc, torch::Tensor cm, torch::Tensor lc,
+    torch::Tensor o_acc, torch::Tensor m_acc, torch::Tensor l_acc,
+    const std::string& binpath
+) {
+  TORCH_CHECK(oc.is_xpu() && oc.is_contiguous() && o_acc.is_xpu() && o_acc.is_contiguous(),
+              "oc and o_acc must be contiguous XPU");
+  TORCH_CHECK(cm.is_contiguous() && lc.is_contiguous() && m_acc.is_contiguous() && l_acc.is_contiguous(),
+              "cm/lc/m_acc/l_acc must be contiguous");
+  int in_dtype = -1;
+  if (oc.scalar_type() == at::kBFloat16) in_dtype = 0;
+  else if (oc.scalar_type() == at::kHalf) in_dtype = 1;
+  else TORCH_CHECK(false, "oc must be bf16 or fp16");
+
+  const int64_t D = o_acc.size(-1);
+  const int64_t R = o_acc.numel() / D;
+  TORCH_CHECK(oc.numel() == o_acc.numel() && cm.numel() == R && lc.numel() == R &&
+                  m_acc.numel() == R && l_acc.numel() == R,
+              "tq_lse_merge_inplace shape mismatch");
+  if (R == 0 || D == 0) return;
+
+  const c10::DeviceGuard guard(oc.device());
+  const int device_index = oc.get_device();
+  auto& st = state_for(device_index, binpath);
+  sycl::queue& que = current_queue(device_index);
+  for (const auto* t : {&oc, &cm, &lc, &o_acc, &m_acc, &l_acc}) {
+    record_input_stream(*t, device_index);
+  }
+  const auto& k = kernel_obj(st, que.get_context(), "hf_tq_lse_merge_bf16", 9);
+  const void* ocp = oc.data_ptr();
+  const void* cmp = cm.data_ptr();
+  const void* lcp = lc.data_ptr();
+  const void* oap = o_acc.data_ptr();
+  const void* map = m_acc.data_ptr();
+  const void* lap = l_acc.data_ptr();
+  const int r32 = (int)R, d32 = (int)D;
+  submit_nd(que, k, (size_t)R, 1, 128, [&](sycl::handler& h) {
+    set_ptr_arg(h, 0, ocp);
+    set_ptr_arg(h, 1, cmp);
+    set_ptr_arg(h, 2, lcp);
+    set_ptr_arg(h, 3, oap);
+    set_ptr_arg(h, 4, map);
+    set_ptr_arg(h, 5, lap);
+    h.set_arg(6, r32); h.set_arg(7, d32); h.set_arg(8, in_dtype);
+  });
+}
+
 std::string probe_stream() {
   sycl::queue& q = c10::xpu::getCurrentXPUStream().queue();
   auto native = sycl::get_native<L0>(q);
@@ -1242,6 +1566,21 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("x"), py::arg("signs"), py::arg("q"), py::arg("u"),
         py::arg("d"), py::arg("bias"), py::arg("capsule"), py::arg("in_div"),
         py::arg("out_f32"), py::arg("binpath"), py::arg("had_block") = 0);
+  m.def("tq_decode_xmx", &tq_decode_xmx,
+        py::arg("query"), py::arg("kv_cache"), py::arg("block_table"), py::arg("seq_lens"),
+        py::arg("centroids"), py::arg("attn_scale"), py::arg("num_splits"),
+        py::arg("sliding_window"), py::arg("softcap"), py::arg("key_fp8"),
+        py::arg("norm_correction"), py::arg("out_dtype_code"), py::arg("binpath"));
+  m.def("tq_dequant_native", &tq_dequant_native,
+        py::arg("kv_cache"), py::arg("block_table_row"), py::arg("centroids"),
+        py::arg("k_out"), py::arg("v_out"), py::arg("n_deq"), py::arg("blk0"),
+        py::arg("key_fp8"), py::arg("norm_correction"), py::arg("binpath"));
+  m.def("tq_row_softmax_inplace", &tq_row_softmax_inplace,
+        py::arg("scores"), py::arg("scale"), py::arg("softcap"),
+        py::arg("causal_qt"), py::arg("causal_base"), py::arg("binpath"));
+  m.def("tq_lse_merge_inplace", &tq_lse_merge_inplace,
+        py::arg("oc"), py::arg("cm"), py::arg("lc"),
+        py::arg("o_acc"), py::arg("m_acc"), py::arg("l_acc"), py::arg("binpath"));
   m.def("probe_stream", &probe_stream);
   m.def("launch_mechanism", &launch_mechanism);
 }

@@ -383,3 +383,78 @@ def dpas_native_fixed(xi8, sx, q, u, d, bias_corr=None, write_i32=False):
     ext = build_extension()
     ret = ext.dpas_w4a8(xi8, sx, q, u, d, _optional_bias(bias_corr), bool(write_i32), _admitted_module(ext, xi8.device))
     return ret
+
+
+def tq_decode_xmx_native(
+    query: torch.Tensor,
+    kv_cache: torch.Tensor,
+    block_table: torch.Tensor,
+    seq_lens: torch.Tensor,
+    centroids: torch.Tensor | None,
+    attn_scale: float,
+    num_splits: int,
+    sliding_window: int,
+    softcap: float,
+    key_fp8: bool,
+    norm_correction: bool,
+    out_dtype: torch.dtype,
+    use_128grf: bool = True,
+) -> torch.Tensor:
+    """Native Xe2 XMX FP16-DPAS compressed-KV decode (k8v4 & 4bit_nc)."""
+    ext = build_extension()
+    binpath = decode_kernel_bin() if use_128grf else kernel_bin()
+    out_code = 1 if out_dtype == torch.float16 else 0
+    return ext.tq_decode_xmx(
+        query, kv_cache, block_table, seq_lens, centroids,
+        float(attn_scale), int(num_splits), int(sliding_window), float(softcap),
+        bool(key_fp8), bool(norm_correction), int(out_code),
+        _admitted_module(ext, query.device, binpath),
+    )
+
+
+def tq_dequant_native(
+    kv_cache: torch.Tensor,
+    block_table_row: torch.Tensor,
+    centroids: torch.Tensor | None,
+    k_out: torch.Tensor,
+    v_out: torch.Tensor,
+    n_deq: int,
+    blk0: int,
+    key_fp8: bool,
+    norm_correction: bool,
+) -> None:
+    """Direct native Level-Zero dequant of k8v4 / 4bit_nc KV cache into BF16/FP16 scratch."""
+    ext = build_extension()
+    ext.tq_dequant_native(
+        kv_cache, block_table_row, centroids, k_out, v_out,
+        int(n_deq), int(blk0), bool(key_fp8), bool(norm_correction),
+        _admitted_module(ext, kv_cache.device, decode_kernel_bin()),
+    )
+
+
+def tq_row_softmax_inplace_native(
+    scores: torch.Tensor, scale: float, softcap: float,
+    causal_qt: int = 0, causal_base: int = 0,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """In-place fused row softmax (+ scale + softcap + optional causal mask) on BF16/FP16 scores."""
+    ext = build_extension()
+    return ext.tq_row_softmax_inplace(
+        scores, float(scale), float(softcap), int(causal_qt), int(causal_base),
+        _admitted_module(ext, scores.device, decode_kernel_bin()),
+    )
+
+
+def tq_lse_merge_inplace_native(
+    oc: torch.Tensor,
+    cm: torch.Tensor,
+    lc: torch.Tensor,
+    o_acc: torch.Tensor,
+    m_acc: torch.Tensor,
+    l_acc: torch.Tensor,
+) -> None:
+    """In-place fused online-LSE update from BF16/FP16 oc into FP32 o_acc/m_acc/l_acc."""
+    ext = build_extension()
+    ext.tq_lse_merge_inplace(
+        oc, cm, lc, o_acc, m_acc, l_acc,
+        _admitted_module(ext, oc.device, decode_kernel_bin()),
+    )
