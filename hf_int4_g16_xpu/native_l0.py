@@ -269,17 +269,54 @@ def launch_mechanism() -> str:
     return build_extension().launch_mechanism()
 
 
-def w4a8_native(x, signs, q, u, d, bias_corr=None):
+def w4a8_native(x, signs, q, u, d, bias_corr=None, had_block: int = 0):
     validate_native_operands(x, signs, q, u, d, bias_corr=_optional_bias(bias_corr), dpas=True)
     ext = build_extension()
-    return ext.fwht_dpas_w4a8(x, signs, q, u, d, _optional_bias(bias_corr), _admitted_module(ext, x.device))
+    return ext.fwht_dpas_w4a8(x, signs, q, u, d, _optional_bias(bias_corr),
+                              _admitted_module(ext, x.device), int(had_block))
 
 
-def decode_native(x, signs, q, u, d, bias_corr=None):
+def decode_native(x, signs, q, u, d, bias_corr=None, had_block: int = 0):
     validate_native_operands(x, signs, q, u, d, bias_corr=_optional_bias(bias_corr))
     ext = build_extension()
     return ext.decode_fused(x, signs, q, u, d, _optional_bias(bias_corr),
-                            _admitted_module(ext, x.device, decode_kernel_bin()))
+                            _admitted_module(ext, x.device, decode_kernel_bin()), int(had_block))
+
+
+def digit_dpas_w4a16_native(x, signs, q, u, d, bias_corr=None, had_block: int = 0, two_stage: bool = False):
+    """16-bit balanced Digit-DPAS W4A16 on Xe2 INT8 XMX (error <= 3e-5, exact INT32 sums)."""
+    validate_native_operands(x, signs, q, u, d, bias_corr=_optional_bias(bias_corr))
+    ext = build_extension()
+    return ext.digit_dpas_w4a16(
+        x, signs, q, u, d, _optional_bias(bias_corr),
+        _admitted_module(ext, x.device), int(had_block), bool(two_stage),
+    )
+
+
+def w4a16_tile_native(x, signs, q, u, d, bias_corr=None, had_block: int = 0):
+    """Native Xe2 tiled W4A16 linear for arbitrary M (including M > 8).
+
+    Defaults to 16-bit balanced Digit-DPAS on Xe2 INT8 XMX when
+    ``HF_INT4_G16_DIGIT_DPAS != "0"`` and ``K <= NATIVE_K_MAX``; falls back to
+    the SIMT ``hf_moe_rotate_*`` + ``hf_moe_tile_*`` path otherwise.
+    """
+    validate_native_operands(x, signs, q, u, d, bias_corr=_optional_bias(bias_corr))
+    m, k = int(x.shape[0]), int(x.shape[1])
+    if (
+        os.environ.get("HF_INT4_G16_DIGIT_DPAS", "1") != "0"
+        and k <= NATIVE_K_MAX
+        and 0 < 2 * m <= BLOCK2D_MAX_EXTENT
+    ):
+        return digit_dpas_w4a16_native(x, signs, q, u, d, bias_corr=bias_corr, had_block=had_block)
+    ext = build_extension()
+    mod = _admitted_module(ext, x.device)
+    xr = ext.moe_rotate(x, signs, mod, int(had_block))
+    ids = torch.zeros((x.shape[0],), dtype=torch.int32, device=x.device)
+    buckets = ext.moe_bucket(ids, 1, mod)
+    bc = _optional_bias(bias_corr)
+    bc3 = bc.unsqueeze(0) if bc is not None else None
+    return ext.moe_tile(xr, q.unsqueeze(0), u.unsqueeze(0), d.unsqueeze(0), bc3,
+                        buckets, 1, False, mod, int(had_block))
 
 
 def moe_supported(x: torch.Tensor, q_pack: torch.Tensor) -> bool:
@@ -288,11 +325,11 @@ def moe_supported(x: torch.Tensor, q_pack: torch.Tensor) -> bool:
                 and packed_weight_surface_error(q_pack) is None)
 
 
-def moe_pair_native(x, expert_ids, signs, q, u, d, bias_corr, in_div: int, out_f32: bool):
+def moe_pair_native(x, expert_ids, signs, q, u, d, bias_corr, in_div: int, out_f32: bool, had_block: int = 0):
     """Grouped routed-expert W4A16 launch; the C++ side validates the full contract."""
     ext = build_extension()
     return ext.moe_pair(x, signs, q, u, d, bias_corr, expert_ids, int(in_div), bool(out_f32),
-                        _admitted_module(ext, x.device))
+                        _admitted_module(ext, x.device, decode_kernel_bin()), int(had_block))
 
 
 # Token rows per grouped tile; hf_moe_tile_* kernels are built for this size.
@@ -316,16 +353,27 @@ def moe_bucket_snapshot(buckets):
     return build_extension().moe_bucket_snapshot(buckets)
 
 
-def moe_rotate_native(x, signs):
+def moe_rotate_native(x, signs, had_block: int = 0):
     """FP32 blockwise Hadamard rotation, the same operations as the pair kernel."""
     ext = build_extension()
-    return ext.moe_rotate(x, signs, _admitted_module(ext, x.device))
+    return ext.moe_rotate(x, signs, _admitted_module(ext, x.device), int(had_block))
 
 
-def moe_tile_native(x_rot, q, u, d, bias_corr, buckets, in_div: int, out_f32: bool):
+def moe_tile_native(x_rot, q, u, d, bias_corr, buckets, in_div: int, out_f32: bool, had_block: int = 0):
     ext = build_extension()
     return ext.moe_tile(x_rot, q, u, d, bias_corr, buckets, int(in_div), bool(out_f32),
-                        _admitted_module(ext, x_rot.device))
+                        _admitted_module(ext, x_rot.device), int(had_block))
+
+
+def moe_dpas_grouped_native(x, signs, q, u, d, bias_corr, buckets, in_div: int, out_f32: bool,
+                            had_block: int = 0, use_128grf: bool = True):
+    """Grouped-by-expert Digit-DPAS W4A16 on Xe2 INT8 XMX."""
+    ext = build_extension()
+    binpath = decode_kernel_bin() if use_128grf else kernel_bin()
+    return ext.moe_dpas_grouped(
+        x, signs, q, u, d, bias_corr, buckets, int(in_div), bool(out_f32),
+        _admitted_module(ext, x.device, binpath), int(had_block),
+    )
 
 
 def dpas_native_fixed(xi8, sx, q, u, d, bias_corr=None, write_i32=False):

@@ -46,7 +46,8 @@ def _grouped_case(experts=24, k=192, n=80, slots=8, rows=(16, 17)):
     return stack, slots, batches
 
 
-def test_mismatched_bucket_descriptor_is_rejected_without_a_host_sync():
+@pytest.mark.parametrize("digit_dpas", ["0", "1"])
+def test_mismatched_bucket_descriptor_is_rejected_without_a_host_sync(monkeypatch, digit_dpas):
     """M=16 and M=17 need the same tile capacity, so no buffer size tells their
     buckets apart.  The rejections run while a graph records, where Level Zero
     refuses a host sync (UR_RESULT_ERROR_UNSUPPORTED_FEATURE), so a check that
@@ -60,7 +61,10 @@ def test_mismatched_bucket_descriptor_is_rejected_without_a_host_sync():
     assert capacity == {33}, "the two batches must be indistinguishable by tile capacity"
     fewer, _ = _random_stack(stack.num_experts - 1, stack.n, stack.k, seed=32, bias=True)
     fewer = _to_device(fewer, stack.k)
-    want = moe_pair_gemm(x_small, ids_small, stack, slots, torch.float32, "native")
+    monkeypatch.setenv("HF_INT4_G16_MOE_DIGIT_DPAS", digit_dpas)
+    # SIMT grouped equals the pair kernel bit for bit; Digit-DPAS is checked against its own eager run.
+    want = (moe_pair_gemm(x_small, ids_small, stack, slots, torch.float32, "native") if digit_dpas == "0"
+            else moe_grouped_gemm(x_small, small, stack, slots, torch.float32))
     for _ in range(2):
         moe_grouped_gemm(x_small, small, stack, slots, torch.float32)
     torch.xpu.synchronize()

@@ -141,6 +141,9 @@ const std::vector<std::pair<const char*, uint32_t>>& required_kernel_abis() {
   static const std::vector<std::pair<const char*, uint32_t>> specs = {
       {"fused_fwht128_actq", 5},
       {"fused_fwht64_actq", 5},
+      {"fused_fwht128_actq16", 5},
+      {"fused_fwht64_actq16", 5},
+      {"hf_digit_combine_bf16", 7},
       {"hf_dpas_m8_sk4", 12},
       {"hf_dpas_m16_sk4", 12},
       {"hf_dpas_m32_sk4", 12},
@@ -177,6 +180,11 @@ const std::vector<std::pair<const char*, uint32_t>>& required_kernel_abis() {
       {"hf_moe_tile_had128_f32", 13},
       {"hf_moe_tile_had64_bf16", 13},
       {"hf_moe_tile_had64_f32", 13},
+      {"hf_moe_actq16_scatter_had128", 7},
+      {"hf_moe_actq16_scatter_had64", 7},
+      {"hf_moe_dpas_tile_bf16", 14},
+      {"hf_moe_dpas_tile_f32", 14},
+      {"hf_moe_i8_scatter", 7},
   };
   return specs;
 }
@@ -382,10 +390,15 @@ const float* optional_bias_ptr(const std::optional<torch::Tensor>& bias, int64_t
   return reinterpret_cast<const float*>(bias->data_ptr());
 }
 
-// The Hadamard block is a pure function of the global K (format.had_block_for_k).
-int had_block_of(int64_t k) {
+// The Hadamard block defaults to a pure function of K (format.had_block_for_k).
+// Callers sharding a Had64 global K onto an even-multiple-of-128 local shard
+// pass had_block=64 explicitly so the shard is never silently rotated as Had128.
+int had_block_of(int64_t k, int64_t had_block = 0) {
   TORCH_CHECK(k > 0 && k % 64 == 0, "K must be a multiple of 128 (Had128) or 64 (Had64), got ", k);
-  return k % 128 == 0 ? 128 : 64;
+  if (had_block == 0) return k % 128 == 0 ? 128 : 64;
+  TORCH_CHECK(had_block == 64 || had_block == 128, "had_block must be 0, 64, or 128, got ", had_block);
+  TORCH_CHECK(k % had_block == 0, "K=", k, " is not divisible by explicit had_block=", had_block);
+  return (int)had_block;
 }
 
 void launch_decode_piece(const sycl::kernel& k, sycl::queue& q,
@@ -409,7 +422,7 @@ void launch_decode_piece(const sycl::kernel& k, sycl::queue& q,
 } // namespace
 
 void fwht_actq(torch::Tensor x, torch::Tensor signs, torch::Tensor xi8, torch::Tensor sx,
-               const std::string& binpath) {
+               const std::string& binpath, int64_t had_block = 0) {
   const c10::DeviceGuard guard(x.device());
   const int device_index = x.get_device();
   auto& st = state_for(device_index, binpath);
@@ -443,7 +456,7 @@ void fwht_actq(torch::Tensor x, torch::Tensor signs, torch::Tensor xi8, torch::T
   record_input_stream(xi8, device_index);
   record_input_stream(sx, device_index);
   const auto& k = kernel_obj(st, q.get_context(),
-                             had_block_of(K) == 128 ? "fused_fwht128_actq" : "fused_fwht64_actq", 5);
+                             had_block_of(K, had_block) == 128 ? "fused_fwht128_actq" : "fused_fwht64_actq", 5);
   const void* xp = x.data_ptr();
   const void* sp = signs.data_ptr();
   const void* xi = xi8.data_ptr();
@@ -541,7 +554,8 @@ torch::Tensor dpas_w4a8(torch::Tensor xi8, torch::Tensor sx, torch::Tensor q, to
 }
 
 torch::Tensor fwht_dpas_w4a8(torch::Tensor x, torch::Tensor signs, torch::Tensor q, torch::Tensor u,
-                             torch::Tensor d, std::optional<torch::Tensor> bias, const std::string& binpath) {
+                             torch::Tensor d, std::optional<torch::Tensor> bias, const std::string& binpath,
+                             int64_t had_block = 0) {
   TORCH_CHECK(x.dim() == 2, "native fwht_dpas input must be rank-2");
   check_int32("M", x.size(0));
   check_int32("K", x.size(1));
@@ -549,12 +563,165 @@ torch::Tensor fwht_dpas_w4a8(torch::Tensor x, torch::Tensor signs, torch::Tensor
   const c10::DeviceGuard guard(x.device());
   auto xi8 = torch::empty({M, K}, x.options().dtype(at::kChar));
   auto sx = torch::empty({M}, x.options().dtype(at::kFloat));
-  fwht_actq(x, signs, xi8, sx, binpath);
+  fwht_actq(x, signs, xi8, sx, binpath, had_block);
   return dpas_w4a8(xi8, sx, q, u, d, bias, false, binpath);
 }
 
+torch::Tensor digit_combine_bf16(torch::Tensor ci32, torch::Tensor sx, torch::Tensor d,
+                                 std::optional<torch::Tensor> bias, const std::string& binpath) {
+  const c10::DeviceGuard guard(ci32.device());
+  const int device_index = ci32.get_device();
+  auto& st = state_for(device_index, binpath);
+  sycl::queue& que = current_queue(device_index);
+  TORCH_CHECK(ci32.dim() == 2 && ci32.is_xpu() && ci32.scalar_type() == at::kInt && ci32.is_contiguous(),
+              "ci32 must be contiguous rank-2 int32 XPU");
+  TORCH_CHECK(ci32.size(0) % 2 == 0, "ci32 row count must be 2*M");
+  const int64_t M = ci32.size(0) / 2, N = ci32.size(1);
+  TORCH_CHECK(sx.dim() == 1 && sx.is_xpu() && sx.scalar_type() == at::kFloat && sx.is_contiguous() && sx.numel() == M,
+              "sx must be contiguous rank-1 fp32 XPU of length M");
+  TORCH_CHECK(d.dim() == 1 && d.is_xpu() && d.scalar_type() == at::kFloat && d.is_contiguous() && d.numel() == N,
+              "d_row must be contiguous rank-1 fp32 XPU of length N");
+  check_same_device(ci32, sx, "sx");
+  check_same_device(ci32, d, "d_row");
+  check_int32("M", M);
+  check_int32("N", N);
+  auto out = torch::empty({M, N}, ci32.options().dtype(at::kBFloat16));
+  if (M == 0 || N == 0) return out;
+  const float* biasp = optional_bias_ptr(bias, N, ci32.device());
+  const auto& k = kernel_obj(st, que.get_context(), "hf_digit_combine_bf16", 7);
+  record_input_stream(ci32, device_index);
+  record_input_stream(sx, device_index);
+  record_input_stream(d, device_index);
+  record_optional_stream(bias, device_index);
+  const void* cp = ci32.data_ptr();
+  const void* sxp = sx.data_ptr();
+  const void* dp = d.data_ptr();
+  const void* op = out.data_ptr();
+  const int m32 = (int)M, n32 = (int)N;
+  const uint32_t gx = (uint32_t)((N + 127) / 128), gy = (uint32_t)M;
+  que.submit([&](sycl::handler& h) {
+    set_ptr_arg(h, 0, cp);
+    set_ptr_arg(h, 1, sxp);
+    set_ptr_arg(h, 2, dp);
+    set_ptr_arg(h, 3, biasp);
+    set_ptr_arg(h, 4, op);
+    h.set_arg(5, m32);
+    h.set_arg(6, n32);
+    h.parallel_for(nd_from_opencl_groups(gx, gy, 1, 128, 1, 1), k);
+  });
+  return out;
+}
+
+torch::Tensor digit_dpas_w4a16(torch::Tensor x, torch::Tensor signs, torch::Tensor q, torch::Tensor u,
+                               torch::Tensor d, std::optional<torch::Tensor> bias, const std::string& binpath,
+                               int64_t had_block = 0, bool two_stage = false) {
+  const c10::DeviceGuard guard(x.device());
+  const int device_index = x.get_device();
+  auto& st = state_for(device_index, binpath);
+  sycl::queue& que = current_queue(device_index);
+  check_common(q, u, d);
+  TORCH_CHECK(x.dim() == 2 && x.is_xpu() && x.scalar_type() == at::kBFloat16 && x.is_contiguous(),
+              "native digit_dpas_w4a16 requires contiguous rank-2 bf16 XPU input");
+  TORCH_CHECK(signs.dim() == 1 && signs.is_xpu() && signs.scalar_type() == at::kChar && signs.is_contiguous(),
+              "signs must be contiguous rank-1 int8 XPU");
+  check_same_device(x, signs, "signs");
+  check_same_device(x, q, "q_pack");
+  const int64_t M = x.size(0), K = x.size(1), N = q.size(1);
+  TORCH_CHECK(K == q.size(0) * 8, "x/q K mismatch");
+  TORCH_CHECK(K % 64 == 0 && K <= kNativeKMax, "native digit_dpas_w4a16 requires K%64==0 and K<=", kNativeKMax);
+  TORCH_CHECK(signs.numel() == K, "signs length ", signs.numel(), " != K ", K);
+  check_int32("2*M", 2 * M);
+  check_int32("K", K);
+  check_int32("N", N);
+  check_aligned("x", x.data_ptr());
+  check_aligned("signs", signs.data_ptr());
+  auto out = torch::empty({M, N}, x.options().dtype(at::kBFloat16));
+  if (M == 0) return out;
+
+  const int block = had_block_of(K, had_block);
+  const int64_t M2 = 2 * M;
+  auto xi8 = torch::empty({M2, K}, x.options().dtype(at::kChar));
+  auto sx = torch::empty({M}, x.options().dtype(at::kFloat));
+  check_block2d_surface("int8 activation", xi8.data_ptr(), K, M2, K);
+
+  record_input_stream(x, device_index);
+  record_input_stream(signs, device_index);
+  record_input_stream(q, device_index);
+  record_input_stream(u, device_index);
+  record_input_stream(d, device_index);
+  record_optional_stream(bias, device_index);
+  record_input_stream(xi8, device_index);
+  record_input_stream(sx, device_index);
+
+  const auto& k_act = kernel_obj(
+      st, que.get_context(), block == 128 ? "fused_fwht128_actq16" : "fused_fwht64_actq16", 5);
+  {
+    const void* xp = x.data_ptr();
+    const void* sp = signs.data_ptr();
+    const void* xip = xi8.data_ptr();
+    const void* sxp = sx.data_ptr();
+    const int k32 = (int)K;
+    que.submit([&](sycl::handler& h) {
+      set_ptr_arg(h, 0, xp);
+      set_ptr_arg(h, 1, sp);
+      set_ptr_arg(h, 2, xip);
+      set_ptr_arg(h, 3, sxp);
+      h.set_arg(4, k32);
+      h.parallel_for(nd_from_opencl_groups((uint32_t)M, 1, 1, 256, 1, 1), k_act);
+    });
+  }
+
+  if (two_stage) {
+    // Reference 2-stage path: dpas_w4a8(write_i32=True) + hf_digit_combine_bf16.
+    auto sx2 = torch::ones({M2}, x.options().dtype(at::kFloat));
+    auto ci32 = dpas_w4a8(xi8, sx2, q, u, d, std::nullopt, true, binpath);
+    return digit_combine_bf16(ci32, sx, d, bias, binpath);
+  }
+
+  // Fused combine epilogue (dump_i32 == 2): zero C_i32 roundtrip, bit-identical to two_stage.
+  auto ci32_dummy = ci32_dummy_for(x.options().dtype(at::kInt), device_index);
+  std::string name; int sg_m, wg_n;
+  bool small_sk4 = M2 <= 32;
+  if (M2 <= 8)       { name = "hf_dpas_m8_sk4";        sg_m = 8;   wg_n = 2; }
+  else if (M2 <= 16) { name = "hf_dpas_m16_sk4";       sg_m = 16;  wg_n = 2; }
+  else if (M2 <= 32) { name = "hf_dpas_m32_sk4";       sg_m = 32;  wg_n = 2; }
+  else if (M2 <= 64) { name = "hf_dpas_m64_n16_wg16";  sg_m = 64;  wg_n = 16; }
+  else if (N <= 5120 && M2 <= 1024) {
+    name = "hf_dpas_m128_n16_wg8"; sg_m = 128; wg_n = 8;
+  } else {
+    name = "hf_dpas_m128_n16"; sg_m = 128; wg_n = 16;
+  }
+  const auto& k_gemm = kernel_obj(st, que.get_context(), name, 12);
+  const float* biasp = optional_bias_ptr(bias, N, x.device());
+  const void* ap = xi8.data_ptr();
+  const void* qp = q.data_ptr();
+  const void* up = u.data_ptr();
+  const void* sxp = sx.data_ptr();
+  const void* dp = d.data_ptr();
+  const void* op = out.data_ptr();
+  const void* cp = ci32_dummy.data_ptr();
+  const int m2_32 = (int)M2, n32 = (int)N, k32 = (int)K, dump = 2;
+  uint32_t lx = small_sk4 ? 128u : (uint32_t)(wg_n * 16);
+  uint32_t gx = (uint32_t)((N + wg_n * 16 - 1) / (wg_n * 16));
+  uint32_t gy = (uint32_t)((M2 + sg_m - 1) / sg_m);
+  que.submit([&](sycl::handler& h) {
+    set_ptr_arg(h, 0, ap);
+    set_ptr_arg(h, 1, qp);
+    set_ptr_arg(h, 2, up);
+    set_ptr_arg(h, 3, sxp);
+    set_ptr_arg(h, 4, dp);
+    set_ptr_arg(h, 5, biasp);
+    set_ptr_arg(h, 6, op);
+    set_ptr_arg(h, 7, cp);
+    h.set_arg(8, m2_32); h.set_arg(9, n32); h.set_arg(10, k32); h.set_arg(11, dump);
+    h.parallel_for(nd_from_opencl_groups(gx, gy, 1, lx, 1, 1), k_gemm);
+  });
+  return out;
+}
+
 torch::Tensor decode_fused(torch::Tensor x, torch::Tensor signs, torch::Tensor q, torch::Tensor u,
-                           torch::Tensor d, std::optional<torch::Tensor> bias, const std::string& binpath) {
+                           torch::Tensor d, std::optional<torch::Tensor> bias, const std::string& binpath,
+                           int64_t had_block = 0) {
   const c10::DeviceGuard guard(x.device());
   const int device_index = x.get_device();
   auto& st = state_for(device_index, binpath);
@@ -592,7 +759,7 @@ torch::Tensor decode_fused(torch::Tensor x, torch::Tensor signs, torch::Tensor q
   record_input_stream(d, device_index);
   record_optional_stream(bias, device_index);
 
-  const std::string stem = had_block_of(K) == 128 ? "hf_decode_fused_m" : "hf_decode_fused_had64_m";
+  const std::string stem = had_block_of(K, had_block) == 128 ? "hf_decode_fused_m" : "hf_decode_fused_had64_m";
   const auto& k = kernel_obj(st, que.get_context(), stem + std::to_string(M), 9);
   launch_decode_piece(k, que, xp, sp, qp, up, dp, biasp, op, N, K);
   return out;
@@ -603,7 +770,7 @@ torch::Tensor decode_fused(torch::Tensor x, torch::Tensor signs, torch::Tensor q
 // read on the device: the launch shape depends only on (pairs, N).
 torch::Tensor moe_pair(torch::Tensor x, torch::Tensor signs, torch::Tensor q, torch::Tensor u, torch::Tensor d,
                        std::optional<torch::Tensor> bias, torch::Tensor ids, int64_t in_div, bool out_f32,
-                       const std::string& binpath) {
+                       const std::string& binpath, int64_t had_block = 0) {
   const c10::DeviceGuard guard(x.device());
   const int device_index = x.get_device();
   auto& st = state_for(device_index, binpath);
@@ -625,7 +792,7 @@ torch::Tensor moe_pair(torch::Tensor x, torch::Tensor signs, torch::Tensor q, to
   check_same_device(x, d, "d_row");
   check_same_device(x, ids, "expert_ids");
   const int64_t K = x.size(1), E = d.size(0), N = d.size(1), P = ids.size(0);
-  const int block = had_block_of(K);
+  const int block = had_block_of(K, had_block);
   TORCH_CHECK(signs.numel() == K, "signs length ", signs.numel(), " != K ", K);
   TORCH_CHECK(E > 0, "empty expert table (E == 0)");
   TORCH_CHECK(q.size(0) == E && q.size(1) == K / 8 && q.size(2) == N, "moe q_pack shape mismatch");
@@ -779,7 +946,8 @@ pybind11::capsule moe_bucket(torch::Tensor ids, int64_t E, const std::string& bi
   return capsule;
 }
 
-torch::Tensor moe_rotate(torch::Tensor x, torch::Tensor signs, const std::string& binpath) {
+torch::Tensor moe_rotate(torch::Tensor x, torch::Tensor signs, const std::string& binpath,
+                         int64_t had_block = 0) {
   TORCH_CHECK(x.dim() == 2 && x.is_xpu() && x.scalar_type() == at::kBFloat16 && x.is_contiguous(),
               "native moe_rotate requires a contiguous rank-2 bf16 XPU input");
   TORCH_CHECK(signs.dim() == 1 && signs.is_xpu() && signs.scalar_type() == at::kChar && signs.is_contiguous(),
@@ -792,7 +960,7 @@ torch::Tensor moe_rotate(torch::Tensor x, torch::Tensor signs, const std::string
   const int64_t M = x.size(0), K = x.size(1);
   check_int32("M", M);
   check_int32("K", K);
-  const int block = had_block_of(K);
+  const int block = had_block_of(K, had_block);
   TORCH_CHECK(signs.numel() == K, "signs length ", signs.numel(), " != K ", K);
   check_aligned("x", x.data_ptr());
   check_aligned("signs", signs.data_ptr());
@@ -813,7 +981,7 @@ torch::Tensor moe_rotate(torch::Tensor x, torch::Tensor signs, const std::string
 
 torch::Tensor moe_tile(torch::Tensor xr, torch::Tensor q, torch::Tensor u, torch::Tensor d,
                        std::optional<torch::Tensor> bias, const pybind11::capsule& capsule, int64_t in_div,
-                       bool out_f32, const std::string& binpath) {
+                       bool out_f32, const std::string& binpath, int64_t had_block = 0) {
   TORCH_CHECK(xr.dim() == 2 && xr.is_xpu() && xr.scalar_type() == at::kFloat && xr.is_contiguous(),
               "native moe_tile requires a contiguous rank-2 fp32 rotated activation");
   TORCH_CHECK(q.dim() == 3 && u.dim() == 3 && d.dim() == 2, "moe q/u/d must be rank 3/3/2");
@@ -831,7 +999,7 @@ torch::Tensor moe_tile(torch::Tensor xr, torch::Tensor q, torch::Tensor u, torch
               buckets.device_index, ", the activation is on device ", device_index);
   TORCH_CHECK(buckets.num_experts == E, "bucket descriptor was built for E=", buckets.num_experts,
               " experts, the expert table has E=", E);
-  const int block = had_block_of(K);
+  const int block = had_block_of(K, had_block);
   TORCH_CHECK(E > 0, "empty expert table (E == 0)");
   TORCH_CHECK(q.size(0) == E && q.size(1) == K / 8 && q.size(2) == N, "moe q_pack shape mismatch");
   TORCH_CHECK(u.size(0) == E && u.size(1) == K / 64 && u.size(2) == N, "moe u_pack shape mismatch");
@@ -889,6 +1057,146 @@ torch::Tensor moe_tile(torch::Tensor xr, torch::Tensor q, torch::Tensor u, torch
   return out;
 }
 
+torch::Tensor moe_dpas_grouped(torch::Tensor x, torch::Tensor signs, torch::Tensor q, torch::Tensor u,
+                               torch::Tensor d, std::optional<torch::Tensor> bias, pybind11::capsule capsule,
+                               int64_t in_div, bool out_f32, const std::string& binpath, int64_t had_block = 0) {
+  const auto& buckets = grouped_buckets(capsule);
+  TORCH_CHECK(x.dim() == 2 && x.is_xpu() && x.scalar_type() == at::kBFloat16 && x.is_contiguous(),
+              "native moe_dpas_grouped requires contiguous rank-2 bf16 XPU input");
+  TORCH_CHECK(signs.dim() == 1 && signs.is_xpu() && signs.scalar_type() == at::kChar && signs.is_contiguous(),
+              "signs must be contiguous rank-1 int8 XPU");
+  TORCH_CHECK(q.dim() == 3 && u.dim() == 3 && d.dim() == 2, "moe q/u/d must be rank 3/3/2");
+  TORCH_CHECK(q.is_xpu() && u.is_xpu() && d.is_xpu(), "packed tensors must be XPU tensors");
+  TORCH_CHECK(q.is_contiguous() && u.is_contiguous() && d.is_contiguous(), "packed tensors must be contiguous");
+  TORCH_CHECK(q.scalar_type() == at::kInt && u.scalar_type() == at::kShort && d.scalar_type() == at::kFloat,
+              "moe packed dtypes must be int32/int16/fp32");
+  const c10::DeviceGuard guard(x.device());
+  const int device_index = x.get_device();
+  auto& st = state_for(device_index, binpath);
+  sycl::queue& que = current_queue(device_index);
+  const int64_t K = x.size(1), E = d.size(0), N = d.size(1), P = buckets.pairs;
+  TORCH_CHECK(buckets.device_index == device_index, "bucket descriptor belongs to xpu:", buckets.device_index,
+              " but input is on xpu:", device_index);
+  TORCH_CHECK(buckets.num_experts == E, "bucket descriptor was built for E=", buckets.num_experts,
+              " experts, the expert table has E=", E);
+  const int block = had_block_of(K, had_block);
+  TORCH_CHECK(K <= kNativeKMax, "moe_dpas_grouped requires K<=", kNativeKMax);
+  TORCH_CHECK(signs.numel() == K, "signs length ", signs.numel(), " != K ", K);
+  TORCH_CHECK(E > 0, "empty expert table (E == 0)");
+  TORCH_CHECK(q.size(0) == E && q.size(1) == K / 8 && q.size(2) == N, "moe q_pack shape mismatch");
+  TORCH_CHECK(u.size(0) == E && u.size(1) == K / 64 && u.size(2) == N, "moe u_pack shape mismatch");
+  TORCH_CHECK(in_div > 0 && P == x.size(0) * in_div, "bucket descriptor was built for ", P,
+              " pairs, this batch has rows ", x.size(0), " * in_div ", in_div);
+  check_same_device(x, signs, "signs");
+  check_same_device(x, q, "q_pack");
+  check_same_device(x, u, "u_pack");
+  check_same_device(x, d, "d_row");
+  check_int32("2*P", 2 * P);
+  check_int32("N", N);
+  check_int32("K", K);
+  check_int32("E", E);
+  check_int32("in_div", in_div);
+  check_packed_weight_surface(q.data_ptr(), K / 8, N);
+  TORCH_CHECK((K / 8) * N * 4 % 64 == 0, "per-expert q_pack stride is not a multiple of 64 B");
+  check_aligned("x", x.data_ptr());
+  check_aligned("signs", signs.data_ptr());
+  check_aligned("u_pack", u.data_ptr());
+  check_aligned("d_row", d.data_ptr());
+  const float* biasp = nullptr;
+  if (bias.has_value() && bias->defined()) {
+    TORCH_CHECK(bias->is_xpu() && bias->scalar_type() == at::kFloat && bias->is_contiguous() &&
+                    bias->dim() == 2 && bias->size(0) == E && bias->size(1) == N,
+                "moe bias_corr must be a contiguous fp32 XPU tensor [E,N]");
+    check_same_device(x, *bias, "bias_corr");
+    check_aligned("bias_corr", bias->data_ptr());
+    biasp = reinterpret_cast<const float*>(bias->data_ptr());
+  }
+
+  const int64_t max_tiles = moe_max_tiles(P, E + 1);
+  torch::Tensor perm = buckets.perm, tiles = buckets.tiles, ntiles = buckets.ntiles;
+  auto xi8 = torch::empty({2 * P, K}, x.options().dtype(at::kChar));
+  auto sx = torch::empty({P}, x.options().dtype(at::kFloat));
+  auto out = torch::empty({P, N}, x.options().dtype(out_f32 ? at::kFloat : at::kBFloat16));
+  check_block2d_surface("moe int8 activation", xi8.data_ptr(), K, 2 * P, K);
+
+  for (const auto* t : {&x, &signs, &q, &u, &d, &perm, &tiles, &ntiles, &xi8, &sx}) {
+    record_input_stream(*t, device_index);
+  }
+  record_optional_stream(bias, device_index);
+
+  const auto& k_tile = kernel_obj(
+      st, que.get_context(), out_f32 ? "hf_moe_dpas_tile_f32" : "hf_moe_dpas_tile_bf16", 14);
+
+  const void* xp = x.data_ptr();
+  const void* sp = signs.data_ptr();
+  const void* pp = perm.data_ptr();
+  const void* xip = xi8.data_ptr();
+  const void* sxp = sx.data_ptr();
+  const void* qp = q.data_ptr();
+  const void* up = u.data_ptr();
+  const void* dp = d.data_ptr();
+  const void* tp = tiles.data_ptr();
+  const void* np = ntiles.data_ptr();
+  const void* op = out.data_ptr();
+  const int p32 = (int)P, n32 = (int)N, k32 = (int)K, e32 = (int)E, div32 = (int)in_div;
+
+  if (in_div > 1) {
+    const int64_t M_in = x.size(0);
+    auto xi8_in = torch::empty({2 * M_in, K}, x.options().dtype(at::kChar));
+    auto sx_in = torch::empty({M_in}, x.options().dtype(at::kFloat));
+    record_input_stream(xi8_in, device_index);
+    record_input_stream(sx_in, device_index);
+    const void* xip_in = xi8_in.data_ptr();
+    const void* sxp_in = sx_in.data_ptr();
+    const auto& k_act1 = kernel_obj(
+        st, que.get_context(), block == 128 ? "fused_fwht128_actq16" : "fused_fwht64_actq16", 5);
+    submit_nd(que, k_act1, (size_t)M_in, 1, 256, [&](sycl::handler& h) {
+      set_ptr_arg(h, 0, xp);
+      set_ptr_arg(h, 1, sp);
+      set_ptr_arg(h, 2, xip_in);
+      set_ptr_arg(h, 3, sxp_in);
+      h.set_arg(4, k32);
+    });
+    const auto& k_scat = kernel_obj(st, que.get_context(), "hf_moe_i8_scatter", 7);
+    submit_nd(que, k_scat, (size_t)P, 1, 128, [&](sycl::handler& h) {
+      set_ptr_arg(h, 0, xip_in);
+      set_ptr_arg(h, 1, sxp_in);
+      set_ptr_arg(h, 2, pp);
+      set_ptr_arg(h, 3, xip);
+      set_ptr_arg(h, 4, sxp);
+      h.set_arg(5, k32);
+      h.set_arg(6, div32);
+    });
+  } else {
+    const auto& k_act = kernel_obj(
+        st, que.get_context(), block == 128 ? "hf_moe_actq16_scatter_had128" : "hf_moe_actq16_scatter_had64", 7);
+    submit_nd(que, k_act, (size_t)P, 1, 256, [&](sycl::handler& h) {
+      set_ptr_arg(h, 0, xp);
+      set_ptr_arg(h, 1, sp);
+      set_ptr_arg(h, 2, pp);
+      set_ptr_arg(h, 3, xip);
+      set_ptr_arg(h, 4, sxp);
+      h.set_arg(5, k32);
+      h.set_arg(6, div32);
+    });
+  }
+
+  submit_nd(que, k_tile, (size_t)max_tiles, (size_t)((N + 127) / 128), 128, [&](sycl::handler& h) {
+    set_ptr_arg(h, 0, xip);
+    set_ptr_arg(h, 1, sxp);
+    set_ptr_arg(h, 2, qp);
+    set_ptr_arg(h, 3, up);
+    set_ptr_arg(h, 4, dp);
+    set_ptr_arg(h, 5, biasp);
+    set_ptr_arg(h, 6, pp);
+    set_ptr_arg(h, 7, tp);
+    set_ptr_arg(h, 8, np);
+    set_ptr_arg(h, 9, op);
+    h.set_arg(10, p32); h.set_arg(11, n32); h.set_arg(12, k32); h.set_arg(13, e32);
+  });
+  return out;
+}
+
 std::string probe_stream() {
   sycl::queue& q = c10::xpu::getCurrentXPUStream().queue();
   auto native = sycl::get_native<L0>(q);
@@ -900,16 +1208,40 @@ std::string launch_mechanism() {
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+  namespace py = pybind11;
   m.def("admit_module", &admit_module);
-  m.def("fwht_actq", &fwht_actq);
+  m.def("fwht_actq", &fwht_actq,
+        py::arg("x"), py::arg("signs"), py::arg("xi8"), py::arg("sx"),
+        py::arg("binpath"), py::arg("had_block") = 0);
   m.def("dpas_w4a8", &dpas_w4a8);
-  m.def("fwht_dpas_w4a8", &fwht_dpas_w4a8);
-  m.def("decode_fused", &decode_fused);
-  m.def("moe_pair", &moe_pair);
+  m.def("fwht_dpas_w4a8", &fwht_dpas_w4a8,
+        py::arg("x"), py::arg("signs"), py::arg("q"), py::arg("u"),
+        py::arg("d"), py::arg("bias"), py::arg("binpath"), py::arg("had_block") = 0);
+  m.def("digit_combine_bf16", &digit_combine_bf16,
+        py::arg("ci32"), py::arg("sx"), py::arg("d"), py::arg("bias"), py::arg("binpath"));
+  m.def("digit_dpas_w4a16", &digit_dpas_w4a16,
+        py::arg("x"), py::arg("signs"), py::arg("q"), py::arg("u"),
+        py::arg("d"), py::arg("bias"), py::arg("binpath"),
+        py::arg("had_block") = 0, py::arg("two_stage") = false);
+  m.def("decode_fused", &decode_fused,
+        py::arg("x"), py::arg("signs"), py::arg("q"), py::arg("u"),
+        py::arg("d"), py::arg("bias"), py::arg("binpath"), py::arg("had_block") = 0);
+  m.def("moe_pair", &moe_pair,
+        py::arg("x"), py::arg("signs"), py::arg("q"), py::arg("u"),
+        py::arg("d"), py::arg("bias"), py::arg("ids"), py::arg("in_div"),
+        py::arg("out_f32"), py::arg("binpath"), py::arg("had_block") = 0);
   m.def("moe_bucket", &moe_bucket);
   m.def("moe_bucket_snapshot", &moe_bucket_snapshot);
-  m.def("moe_rotate", &moe_rotate);
-  m.def("moe_tile", &moe_tile);
+  m.def("moe_rotate", &moe_rotate,
+        py::arg("x"), py::arg("signs"), py::arg("binpath"), py::arg("had_block") = 0);
+  m.def("moe_tile", &moe_tile,
+        py::arg("xr"), py::arg("q"), py::arg("u"), py::arg("d"),
+        py::arg("bias"), py::arg("capsule"), py::arg("in_div"),
+        py::arg("out_f32"), py::arg("binpath"), py::arg("had_block") = 0);
+  m.def("moe_dpas_grouped", &moe_dpas_grouped,
+        py::arg("x"), py::arg("signs"), py::arg("q"), py::arg("u"),
+        py::arg("d"), py::arg("bias"), py::arg("capsule"), py::arg("in_div"),
+        py::arg("out_f32"), py::arg("binpath"), py::arg("had_block") = 0);
   m.def("probe_stream", &probe_stream);
   m.def("launch_mechanism", &launch_mechanism);
 }

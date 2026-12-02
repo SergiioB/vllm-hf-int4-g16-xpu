@@ -56,6 +56,15 @@ pytestmark = pytest.mark.skipif(not torch.xpu.is_available(), reason="requires X
 DEV = "xpu"
 
 
+@pytest.fixture(autouse=True)
+def _simt_grouped_path(monkeypatch):
+    """These tests pin the SIMT grouped kernel: bit-identical to the pair kernel.
+    Digit-DPAS (the default grouped path since v0.5.0) quantizes the rotated
+    activation to 16 bits, so it is checked against a tolerance in
+    test_hf_int4_g16_moe.py instead."""
+    monkeypatch.setenv("HF_INT4_G16_MOE_DIGIT_DPAS", "0")
+
+
 def _offset_view(t: torch.Tensor, offset_bytes: int) -> torch.Tensor:
     """A contiguous view of ``t``'s values that starts ``offset_bytes`` into new storage."""
     skip = offset_bytes // t.element_size()

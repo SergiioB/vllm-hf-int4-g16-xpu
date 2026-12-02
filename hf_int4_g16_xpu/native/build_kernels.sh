@@ -49,7 +49,9 @@ except Exception as e:
     raise SystemExit(f'readelf .ze_info failed: {e}')
 names = set(re.findall(r'- name:\s+([A-Za-z0-9_]+)', txt))
 expected = {
-    'fused_fwht128_actq', 'fused_fwht64_actq', 'reduce_gsk2_epilogue',
+    'fused_fwht128_actq', 'fused_fwht64_actq',
+    'fused_fwht128_actq16', 'fused_fwht64_actq16', 'hf_digit_combine_bf16',
+    'reduce_gsk2_epilogue',
     'hf_decode_fused_had64_m1', 'hf_decode_fused_had64_m2', 'hf_decode_fused_had64_m3',
     'hf_decode_fused_had64_m4', 'hf_decode_fused_had64_m5', 'hf_decode_fused_had64_m6',
     'hf_decode_fused_had64_m7', 'hf_decode_fused_had64_m8',
@@ -59,6 +61,8 @@ expected = {
     'hf_moe_rotate_had128', 'hf_moe_rotate_had64',
     'hf_moe_tile_had128_bf16', 'hf_moe_tile_had128_f32',
     'hf_moe_tile_had64_bf16', 'hf_moe_tile_had64_f32',
+    'hf_moe_actq16_scatter_had128', 'hf_moe_actq16_scatter_had64',
+    'hf_moe_dpas_tile_bf16', 'hf_moe_dpas_tile_f32',
     'hf_dpas_m8_sk4', 'hf_dpas_m16_sk4', 'hf_dpas_m32_sk4',
     'hf_dpas_m32_n16', 'hf_dpas_m64_n16', 'hf_dpas_m64_n16_wg16',
     'hf_dpas_m128_n16', 'hf_dpas_m128_n16_wg8', 'hf_dpas_m128_n16_wg8_p1',
@@ -66,11 +70,50 @@ expected = {
     'bf16_m8_sk4', 'bf16_m16_sk4', 'bf16_m32_n16', 'bf16_m128_n16',
     'hf_decode_fused_m1', 'hf_decode_fused_m2', 'hf_decode_fused_m3', 'hf_decode_fused_m4',
     'hf_decode_fused_m5', 'hf_decode_fused_m6', 'hf_decode_fused_m7', 'hf_decode_fused_m8',
+    'hf_moe_i8_scatter',
+    'hf_tq_decode_k8v4_d128', 'hf_tq_decode_k8v4_d256', 'hf_tq_decode_k8v4_d512',
+    'hf_tq_decode_4bit_d128', 'hf_tq_decode_4bit_d256', 'hf_tq_decode_4bit_d512',
+    'hf_tq_decode_stage2',
+    'hf_tq_dequant_k8v4_bf16', 'hf_tq_dequant_4bit_bf16',
+    'hf_tq_row_softmax_bf16', 'hf_tq_lse_merge_bf16',
     'mlx_decode_m1', 'mlx_decode_m2', 'mlx_decode_m4',
 }
 if names != expected:
     raise SystemExit(f'exported kernel set mismatch: missing={sorted(expected-names)} extra={sorted(names-expected)}')
-grfs = [int(x) for x in re.findall(r'grf_count:\s+(\d+)', txt)]
+def ze_info_text(payload: bytes) -> str:
+    # Read the raw .ze_info YAML from the ELF section table; `readelf -p` prefixes every line with an offset,
+    # which breaks the per-kernel section regex below.
+    import struct
+    shoff = struct.unpack_from('<Q', payload, 0x28)[0]
+    shentsize, shnum, shstrndx = struct.unpack_from('<HHH', payload, 0x3A)
+    secs = [struct.unpack_from('<IIQQQQIIQQ', payload, shoff + i * shentsize) for i in range(shnum)]
+    stro = secs[shstrndx][4]
+    for sec in secs:
+        name = payload[stro + sec[0]:payload.index(b'\0', stro + sec[0])].decode()
+        if name == '.ze_info':
+            return payload[sec[4]:sec[4] + sec[5]].decode()
+    raise SystemExit('.ze_info section not found')
+
+def parse_kernel_stats(ze_yaml: str) -> dict[str, tuple[int, int]]:
+    # Only the `kernels:` block carries execution_env (grf_count, spill_size);
+    # ignore later blocks like `kernels_misc_info:` which repeat `- name:`.
+    kblock = ze_yaml.split('kernels_misc_info:', 1)[0]
+    stats: dict[str, tuple[int, int]] = {}
+    for m in re.finditer(r'- name:\s+([A-Za-z0-9_]+)\n(.*?)(?=\n  - name:|\Z)', kblock, re.S):
+        kname, sec = m.group(1), m.group(2)
+        grf = re.search(r'grf_count:\s+(\d+)', sec)
+        spill = re.search(r'spill_size:\s+(\d+)', sec)
+        if grf:
+            stats[kname] = (int(grf.group(1)), int(spill.group(1)) if spill else 0)
+    return stats
+
+main_stats = parse_kernel_stats(ze_info_text(data))
+if set(main_stats) != expected:
+    raise SystemExit(f'256-GRF kernel stats mismatch: missing={sorted(expected - set(main_stats))}')
+spills_256 = {k: sp for k, (g, sp) in main_stats.items() if sp != 0}
+if spills_256:
+    raise SystemExit(f'HARD 0-SPILL GATE FAILED on 256-GRF zebin: {spills_256}')
+grfs = [g for g, _ in main_stats.values()]
 meta = {
     'source_sha256': hashlib.sha256((root/'hf_int4_kernels.cl').read_bytes()).hexdigest(),
     'binary_sha256': hashlib.sha256(data).hexdigest(),
@@ -81,7 +124,7 @@ meta = {
     'exported_kernels': sorted(names),
     'grf_count_min': min(grfs) if grfs else None,
     'grf_count_max': max(grfs) if grfs else None,
-    'spill_metadata_present': 'spill' in txt.lower(),
+    'spill_metadata_present': bool(spills_256),
     'required_kernels_present': True,
 }
 if not grfs or min(grfs) != 256 or max(grfs) != 256:
@@ -89,33 +132,25 @@ if not grfs or min(grfs) != 256 or max(grfs) != 256:
 
 decode_bin = root / 'build' / 'hf_int4_kernels_decode128_bmg.bin'
 decode_data = decode_bin.read_bytes()
-def ze_info_text(data):
-    # Read the raw .ze_info YAML from the ELF section table; `readelf -p` prefixes every line with an offset,
-    # which breaks the per-kernel section regex below.
-    import struct
-    shoff = struct.unpack_from('<Q', data, 0x28)[0]
-    shentsize, shnum, shstrndx = struct.unpack_from('<HHH', data, 0x3A)
-    secs = [struct.unpack_from('<IIQQQQIIQQ', data, shoff + i * shentsize) for i in range(shnum)]
-    stro = secs[shstrndx][4]
-    for sec in secs:
-        name = data[stro + sec[0]:data.index(b'\0', stro + sec[0])].decode()
-        if name == '.ze_info':
-            return data[sec[4]:sec[4] + sec[5]].decode()
-    raise SystemExit('decode128 .ze_info section not found')
 decode_txt = ze_info_text(decode_data)
-decode_names = set(re.findall(r'- name:\s+([A-Za-z0-9_]+)', decode_txt))
-if decode_names != expected:
+decode_stats = parse_kernel_stats(decode_txt)
+if set(decode_stats) != expected:
     raise SystemExit('decode128 exported kernel set mismatch')
-decode_kernel_names = [n for n in sorted(expected) if n.startswith('hf_decode_fused')]
+# Every 128-GRF-dispatched kernel must be clean 128-GRF with 0 spills.
+decode128_prefixes = (
+    'hf_decode_fused', 'hf_moe_pair', 'fused_fwht',
+    'hf_moe_bucket', 'hf_moe_rotate', 'hf_moe_tile',
+    'hf_moe_actq16_scatter', 'hf_moe_dpas_tile',
+    'hf_dpas_m8', 'hf_dpas_m16', 'hf_dpas_m32', 'hf_dpas_m64',
+    'hf_digit_combine', 'hf_moe_i8_scatter', 'hf_moe_weighted_sum', 'hf_moe_act_mul',
+    'hf_tq_decode', 'hf_tq_dequant', 'hf_tq_row_softmax', 'hf_tq_lse_merge',
+    'mlx_decode',
+)
+decode_kernel_names = [n for n in sorted(expected) if n.startswith(decode128_prefixes)]
 for name in decode_kernel_names:
-    m = re.search(r'- name:\s+' + re.escape(name) + r'\n(.*?)(?=\n  - name:|\Z)', decode_txt, re.S)
-    if not m:
-        raise SystemExit(f'missing decode128 metadata for {name}')
-    section = m.group(1)
-    grf = re.search(r'grf_count:\s+(\d+)', section)
-    spill = re.search(r'spill_size:\s+(\d+)', section)
-    if not grf or int(grf.group(1)) != 128 or spill:
-        raise SystemExit(f'decode128 kernel {name} is not clean 128-GRF (spill={spill.group(1) if spill else 0})')
+    g, sp = decode_stats[name]
+    if g != 128 or sp != 0:
+        raise SystemExit(f'HARD 0-SPILL GATE FAILED on decode128 kernel {name}: grf={g}, spill={sp}')
 meta['decode128_binary_sha256'] = hashlib.sha256(decode_data).hexdigest()
 meta['decode128_binary_bytes'] = len(decode_data)
 meta['decode128_build_options'] = '-cl-std=CL3.0 -cl-mad-enable'

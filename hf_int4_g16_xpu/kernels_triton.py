@@ -288,14 +288,23 @@ def _validate_activation_signs(x: torch.Tensor, signs: torch.Tensor) -> tuple[in
     return m, k
 
 
-def fwht_actq(x: torch.Tensor, signs: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+def _resolve_had_block(k: int, had_block: int = 0) -> int:
+    if had_block == 0:
+        return had_block_for_k(k)
+    if had_block not in (64, 128) or k % had_block != 0:
+        raise ValueError(f"invalid explicit had_block={had_block} for K={k}")
+    return int(had_block)
+
+
+def fwht_actq(x: torch.Tensor, signs: torch.Tensor, had_block: int = 0) -> tuple[torch.Tensor, torch.Tensor]:
     _validate_activation_signs(x, signs)
     m, k = x.shape
+    block = _resolve_had_block(k, had_block)
     out = torch.empty((m, k), device=x.device, dtype=torch.int8)
     scale = torch.empty((m,), device=x.device, dtype=torch.float32)
     fwht_actq_kernel[(triton.cdiv(m, 16),)](
         x, signs, out, scale, m, k,
-        x.stride(0), x.stride(1), out.stride(0), out.stride(1), BM=16, BK=had_block_for_k(k),
+        x.stride(0), x.stride(1), out.stride(0), out.stride(1), BM=16, BK=block,
     )
     return out, scale
 
@@ -310,7 +319,7 @@ def fwht128_actq(x: torch.Tensor, signs: torch.Tensor) -> tuple[torch.Tensor, to
 def w4a16_linear(
     x: torch.Tensor, q_pack: torch.Tensor, u_pack: torch.Tensor, d_row: torch.Tensor,
     signs: torch.Tensor, bias: torch.Tensor | None = None, bias_corr: torch.Tensor | None = None,
-    out_dtype: torch.dtype | None = None,
+    out_dtype: torch.dtype | None = None, had_block: int = 0,
 ) -> torch.Tensor:
     if x.ndim != 2:
         raise ValueError("w4a16_linear expects a rank-2 activation")
@@ -322,7 +331,7 @@ def w4a16_linear(
     bias_arg = bias if bias is not None else db
     bc_arg = bias_corr if bias_corr is not None else db
     grid = (triton.cdiv(m, 16), triton.cdiv(n, 16))
-    block = had_block_for_k(k)
+    block = _resolve_had_block(k, had_block)
     hf_int4_g16_w4a16_kernel[grid](
         x, signs, _h32(x.device, block), q_pack, u_pack, d_row, bias_arg, bc_arg, out,
         m, n, k, x.stride(0), x.stride(1), out.stride(0), out.stride(1),
@@ -360,9 +369,9 @@ def w4a8_linear_from_quantized(
 def w4a8_linear(
     x: torch.Tensor, q_pack: torch.Tensor, u_pack: torch.Tensor, d_row: torch.Tensor,
     signs: torch.Tensor, bias: torch.Tensor | None = None, bias_corr: torch.Tensor | None = None,
-    out_dtype: torch.dtype | None = None,
+    out_dtype: torch.dtype | None = None, had_block: int = 0,
 ) -> torch.Tensor:
-    xi8, sx = fwht_actq(x, signs)
+    xi8, sx = fwht_actq(x, signs, had_block=had_block)
     return w4a8_linear_from_quantized(
         xi8, sx, q_pack, u_pack, d_row, bias, bias_corr, out_dtype or x.dtype
     )
@@ -371,7 +380,7 @@ def w4a8_linear(
 def moe_pair_gemm(
     x: torch.Tensor, expert_ids: torch.Tensor, q_pack: torch.Tensor, u_pack: torch.Tensor,
     d_row: torch.Tensor, signs: torch.Tensor, bias_corr: torch.Tensor | None,
-    in_div: int, out: torch.Tensor,
+    in_div: int, out: torch.Tensor, had_block: int = 0,
 ) -> torch.Tensor:
     """Run :func:`hf_int4_g16_moe_pair_kernel` into ``out`` ``[P, N]``; operands are pre-validated."""
     num_experts, n = d_row.shape
@@ -380,7 +389,7 @@ def moe_pair_gemm(
         raise ValueError("empty expert table: there is no expert 0 to read")
     k = x.shape[1]
     pairs = expert_ids.shape[0]
-    block = had_block_for_k(k)
+    block = _resolve_had_block(k, had_block)
     bc_arg = bias_corr if bias_corr is not None else _dummy_f32(x.device)
     hf_int4_g16_moe_pair_kernel[(pairs, triton.cdiv(n, 32))](
         x, signs, _h32(x.device, block), expert_ids, q_pack, u_pack, d_row, bc_arg, out,

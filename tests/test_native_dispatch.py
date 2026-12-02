@@ -56,6 +56,7 @@ def stubs(monkeypatch):
     monkeypatch.setattr(ops.tk, "w4a16_linear", stub("triton_w4a16"))
     monkeypatch.setattr(ops.tk, "w4a8_linear", stub("triton_w4a8"))
     monkeypatch.setattr(native_l0, "decode_native", stub("native_w4a16"))
+    monkeypatch.setattr(native_l0, "w4a16_tile_native", stub("native_w4a16_tile"))
     monkeypatch.setattr(native_l0, "w4a8_native", stub("native_w4a8"))
     monkeypatch.setattr(native_l0, "_FALLBACKS_LOGGED", set())
     handler = Records()
@@ -140,15 +141,13 @@ def test_w4a16_decode_is_native_up_to_eight_rows(stubs, native_accepts_everythin
     assert ran == ["native_w4a16"] and log.messages == []
 
 
-def test_w4a16_above_eight_rows_reports_the_triton_fallback_once(stubs, native_accepts_everything):
+def test_w4a16_above_eight_rows_uses_native_tile_without_fallback(stubs, native_accepts_everything):
     ran, log = stubs
     x, qp, up, d, signs = _case(9, 128)
     ops.hf_int4_g16_linear(x, qp, up, d, signs, backend="auto", mode="w4a16")
-    ops.hf_int4_g16_linear(x, qp, up, d, signs, backend="auto", mode="w4a16")
-    assert ran == ["triton_w4a16"] * 2
-    assert len(log.messages) == 1 and "M=9 > 8" in log.messages[0]
-    with pytest.raises(RuntimeError, match="no W4A16 kernel for M=9 > 8"):
-        ops.hf_int4_g16_linear(x, qp, up, d, signs, backend="native", mode="w4a16")
+    ops.hf_int4_g16_linear(x, qp, up, d, signs, backend="native", mode="w4a16")
+    assert ran == ["native_w4a16_tile"] * 2
+    assert log.messages == []
 
 
 @pytest.mark.parametrize("m,expected", [

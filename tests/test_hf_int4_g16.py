@@ -621,7 +621,7 @@ def test_admit_module_hashes_once_and_launches_never_reread_binary(tmp_path, mon
             fn = getattr(real, name)
 
             def wrapped(*args):
-                calls.append((name, args[-1] if args else None))
+                calls.append((name, next((a for a in args if isinstance(a, str)), None)))
                 return fn(*args)
 
             return wrapped
