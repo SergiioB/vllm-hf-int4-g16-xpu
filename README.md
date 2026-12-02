@@ -8,8 +8,8 @@ An out-of-tree vLLM quantization plugin for `HF-INT4-G16` (`Had128NoPerm`) weigh
 ## Requirements
 
 - `vllm/vllm-openai-xpu:v0.31.0` (image id `95ac815038c4`; Python 3.12.3, `torch 2.14.0+xpu`, `triton 3.8.0+xpu`, `transformers 5.17.0`)
-- One Intel Arc Pro B70. Other GPUs have not been tested.
-- Dense or MoE checkpoints. MoE support is single-GPU only; see [MoE](#moe-routed-experts) for what has been tested.
+- One or two Intel Arc Pro B70. Other GPUs have not been tested.
+- Dense or MoE checkpoints. MoE runs on one GPU, with expert parallelism, or with block-aligned tensor parallelism; see [MoE](#moe-routed-experts).
 
 ## Install
 
@@ -89,13 +89,19 @@ Expert tensors are `<ns>.{e}.{gate_proj,up_proj,down_proj}.{qweight,scales,scale
 
 vLLM keeps routing and shared experts. `HFInt4G16MoEMethod` runs the routed experts:
 
-- Routing is read on the device, never on the host, so the forward stays correct when vLLM replays an XPU graph with new routing. Batches of up to 15 tokens run one (token, slot) kernel launch per GEMM. From 16 tokens on, native BF16 batches bucket the pairs by expert on the device, rotate each activation row once, and apply each unpacked 64-wide weight panel to up to 16 token rows. Both paths give bit-identical outputs, and the choice depends only on the token count. The bucket buffers live in an opaque descriptor bound to the pair count, expert count and device, and the grouped GEMM rejects it for any other batch.
+- Routing is read on the device, never on the host, so the forward stays correct when vLLM replays an XPU graph with new routing. Batches of up to 15 tokens run one (token, slot) kernel launch per GEMM. From 16 tokens on, native BF16 batches bucket the pairs by expert on the device, rotate each activation row once, and apply each unpacked 64-wide weight panel to up to 16 token rows. The choice depends only on the token count. From v0.5.0 the grouped path runs on INT8 XMX through Digit-DPAS (see [Digit-DPAS](#digit-dpas-prefill)), so it is close to the pair path but no longer bit-identical. `HF_INT4_G16_MOE_DIGIT_DPAS=0` restores the 0.4.x SIMT grouped kernel, which is bit-identical to the pair path. The bucket buffers live in an opaque descriptor bound to the pair count, expert count and device, and the grouped GEMM rejects it for any other batch.
 - Expert ids outside `[0, E)` contribute zero. `int64` ids are masked before they are narrowed to `int32`. Activations and router weights must be BF16, FP16 or FP32.
 - The gate/up output is rounded to BF16. The activation (`silu`, `gelu` or `gelu_tanh`) is computed in FP32. Each expert output stays FP32 until the weighted sum, which is cast to BF16 once.
 - Experts always run W4A16. `HF_INT4_G16_MODE=w4a8` is an error for a MoE model. `auto` applies W4A8 to dense layers only.
 - vLLM does not track every missing weight for quantized models, so the plugin checks coverage itself. An expert layer with no `moe_modules` entry must have a complete full-precision bank in the checkpoint. GraniteMoE's `input_linear.weight` and `output_linear.weight` count only under their raw `block_sparse_moe` names, never under an `.experts` namespace. A packed bank may hold nothing but packed tensors, including tensors that only a shard header lists. Before the first forward, every packed dense and expert module in the manifest must have been bound to a layer and processed. The one exception is the K/V tensors that vLLM itself drops for Gemma-4 KV-shared layers.
 
-The method raises an error for tensor, data, pipeline-context or expert parallelism above 1, EPLB, expert biases, non-gated activations (NemotronH), SwiGLU clamp variants and `apply_router_weight_on_input`.
+Multi-GPU (v0.5.0):
+
+- Expert parallelism (`--enable-expert-parallel`) gives each GPU whole experts, so no Hadamard block is split. Use it for Gemma-4-26B-A4B: its `I = 704` splits into 352 under TP=2, and 352 is not a multiple of Had64.
+- Tensor parallelism shards `w13` by output column and `w2` by input row, only when each shard of `I` is a multiple of its Hadamard block. Otherwise the load fails and names `--enable-expert-parallel`. Only rank 0 adds `w2.bias_corr`, and the layer refuses to load if vLLM would skip the final all-reduce.
+- Dense row-parallel layers whose `K` shard is not block-aligned (Gemma-4 `K = 2112` at TP=2) give each rank a whole number of Hadamard blocks of `K` (uneven when needed). Each rank gathers the full input, takes its `K` slice, and vLLM's all-reduce sums the partial outputs.
+
+The method raises an error for data, pipeline-context or sequence parallelism above 1, EPLB, expert biases, non-gated activations (NemotronH), SwiGLU clamp variants and `apply_router_weight_on_input`.
 
 ## Full-H GPTQ Checkpoints (v2)
 
@@ -168,14 +174,112 @@ vllm serve /path/to/Qwen3.8-27B-HF-INT4-G16-BC \
 
 | Variable | Values | Effect |
 |---|---|---|
-| `HF_INT4_G16_MODE` | `w4a16` (default), `auto`, `w4a8` | `auto` uses native W4A16 for batch sizes 1 to `HF_INT4_G16_DECODE_MAX_M` (4 by default) and native INT8 DPAS W4A8 above that. W4A8 rounds activations to INT8. `w4a16` runs batches 1 to 8 on the native decode and batches above 8 on Triton, and logs that once. |
+| `HF_INT4_G16_MODE` | `w4a16` (default), `auto`, `w4a8` | `auto` uses native W4A16 for batch sizes 1 to `HF_INT4_G16_DECODE_MAX_M` (4 by default) and native INT8 DPAS W4A8 above that. W4A8 rounds activations to INT8. `w4a16` runs batches 1 to 8 on the native decode and batches above 8 on the native tiled kernel (Digit-DPAS by default). Read at every call since v0.5.0, so a warm compile cache cannot replay another boot's mode. |
 | `HF_INT4_G16_DECODE_MAX_M` | `4` (default), `8` | Largest batch that `HF_INT4_G16_MODE=auto` runs as W4A16 decode. This variable only affects `auto`: forcing `HF_INT4_G16_MODE=w4a16` always uses the native decode up to `M = 8`, whatever this value is. `4` is the 0.2.0 policy. `8` is an opt-in: at M = 8 the W4A8 DPAS kernel is faster than the 8-row W4A16 decode (164 µs against 253 µs per call in the Phase A kernel measurement). Any other value raises `ValueError` when the first layer loads. To go back to 0.2.0 behavior, unset it. |
 | `HF_INT4_G16_BACKEND` | `auto` (default), `native`, `triton` | `auto` falls back to Triton when the native kernels cannot run a layer and logs the cause once per layer shape. `native` raises instead. `triton` runs the reference kernels. |
 | `HF_INT4_G16_BIASCORR_MODE` | `default`, `off`, `neg_zero` | Load the stored `.bias_corr` tensors, skip them, or load `-0.0f` for a bit-identity check. |
+| `HF_INT4_G16_DIGIT_DPAS` | `1` (default), `0` | Dense W4A16 batches above 8 rows: Digit-DPAS on INT8 XMX, or `0` for the SIMT tiled kernel. |
+| `HF_INT4_G16_MOE_DIGIT_DPAS` | `1` (default), `0` | Grouped MoE (16 tokens and up): Digit-DPAS, or `0` for the SIMT grouped kernel, bit-identical to the pair path. |
+| `HF_INT4_G16_XE2_TQ_ATTN` | `1` (default), `0` | Replace vLLM's TurboQuant attention backend with this plugin's Xe2 backend. Read once at plugin load. |
+| `HF_INT4_G16_XE2_ROTATE_V` | `1` (default), `0` | Store V multiplied by the TurboQuant Hadamard and undo it on the attention output. |
+| `HF_INT4_G16_XMX_TQ_DECODE` | `1` (default), `0` | Decode attention on the native XMX kernel (`turboquant_k8v4` and `turboquant_4bit_nc`), or `0` for vLLM's Triton kernel. |
+| `HF_INT4_G16_XE2_FAST_PREFILL` | `1` (default), `0` | Prefill attention over cached KV: native dequant and fused softmax kernels with BF16/FP16 scores, or `0` for the PyTorch path. |
+| `HF_INT4_G16_ALLOW_UNREDUCED_ROW_TP` | unset (default), `1` | Lets a TP>1 layer with `bias_corr` load when vLLM skips its all-reduce. Set it only when something else sums the shards exactly once. |
 
 For hybrid attention and linear-attention models on a 32 GiB card, set `--max-num-seqs 96` or lower.
 
-Gemma-4-26B-A4B: serve with `--kv-cache-dtype auto`, not `fp8`. On one B70 at 230 W with `vllm/vllm-openai-xpu:v0.31.0`, the same checkpoint decoded 58.18 tok/s at 7,271 prompt tokens with `auto` and 24.21 tok/s with `fp8` (n=3 each, same session, control repeated at 24.19). Prefill went from 386 to 611 tok/s. `HF_INT4_G16_BACKEND=auto` against `native` changed nothing (24.22 tok/s). Only the KV dtype differed between those arms, so the cost is in vLLM's fp8 KV path for this model, which runs on `TRITON_ATTN` (inferred from the arms; the kernel was not profiled).
+Gemma-4-26B-A4B: from v0.5.0, serve with `--kv-cache-dtype turboquant_k8v4` for speed at depth (68.69 against 40.58 tok/s at 32K; see [Compressed KV Cache](#compressed-kv-cache-turboquant)). BF16 (`auto`) holds more tokens on this model. Never use `fp8`. On one B70 at 230 W with `vllm/vllm-openai-xpu:v0.31.0`, the same checkpoint decoded 58.18 tok/s at 7,271 prompt tokens with `auto` and 24.21 tok/s with `fp8` (n=3 each, same session, control repeated at 24.19). Prefill went from 386 to 611 tok/s. `HF_INT4_G16_BACKEND=auto` against `native` changed nothing (24.22 tok/s). Only the KV dtype differed between those arms, so the cost is in vLLM's fp8 KV path for this model, which runs on `TRITON_ATTN` (inferred from the arms; the kernel was not profiled).
+
+## Digit-DPAS Prefill
+
+Xe2 has INT8 matrix units (XMX) but the W4A16 path keeps 16-bit activations. Digit-DPAS runs those activations on the INT8 units:
+
+1. Rotate the activation row with the layer's Hadamard, as before.
+2. Quantize the row to int16 with one scale per row: `max|x| / 32639`.
+3. Split each int16 into a high and a low int8 digit. Run two INT8 DPAS products against the INT4 weights.
+4. Combine: `(256 * hi + lo) * row_scale * d_row + bias_corr`.
+
+The int16 step keeps about 15 bits of each activation, so the result is close to W4A16 but not bit-identical. It is a Class 2 change: tests compare it with an FP64 oracle, not bit for bit. The row scale comes from the activations a GPU holds, so a row-parallel layer under TP>1 gives slightly different results from TP=1. It runs for dense W4A16 batches above 8 rows and grouped MoE batches from 16 tokens. Decode (1 to 8 rows) is unchanged. `HF_INT4_G16_DIGIT_DPAS=0` and `HF_INT4_G16_MOE_DIGIT_DPAS=0` turn it off.
+
+Gemma-4-26B-A4B on one B70, BF16 KV, one request (n=3 median): TTFT at 8K went from 14.16 s to 12.03 s, at 32K from 190.13 s to 181.5 s. Decode did not change (92.2 tok/s at 0K). Served PPL on 8 × 4,096-token rows: 11.1113 off, 11.1005 on (−0.10%, 95% CI includes 0).
+
+## Compressed KV Cache (TurboQuant)
+
+vLLM 0.31 ships TurboQuant KV (`--kv-cache-dtype turboquant_k8v4` or `turboquant_4bit_nc`), but its attention backend has no sliding window, no `head_dim = 512` and no multimodal prefix, so Gemma-4 cannot use it. This plugin registers its own backend for the same KV layout:
+
+- Sliding-window layers mask exactly and never read evicted blocks.
+- `head_dim` 128, 256 and 512, GQA, logit softcap and `mm_prefix`.
+- Prefill over cached KV dequantizes in fixed chunks (at most 32 MiB of workspace) and merges with log-sum-exp, instead of reserving `max_model_len` of BF16 KV.
+- Decode runs on a native XMX kernel that packs the GQA heads of one KV head into one tile.
+- V is stored multiplied by TurboQuant's Hadamard matrix and the output is multiplied by it once more. The matrix is symmetric and orthonormal, so this is exact in real arithmetic, and it spreads V outliers before 4-bit quantization.
+
+How to read the PPL columns: each row is served PPL on 8 sequences of 4,096 tokens, scored only at positions 2,048 to 4,095. vLLM prefills in 2,048-token chunks, so only those positions attend over KV read back from the compressed cache; the first chunk sees fresh K and V. The change is against BF16 KV on the same positions, with a 95% block-bootstrap CI. PPL does not exercise the decode kernel; the needle tests and the kernel tests cover it.
+
+One B70 at 230 W, one request, 256 greedy output tokens, n=3 medians, 32K maximum context.
+
+**Gemma-4-26B-A4B** (BF16 KV fits 262,144 tokens, see below):
+
+| KV cache | Decode tok/s at 0K / 8K / 32K | TTFT at 32K | PPL vs BF16 KV |
+|---|---:|---:|---:|
+| BF16 (`auto`) | 92.19 / 58.57 / 40.58 | 181.5 s | reference |
+| `turboquant_k8v4`, V not rotated, Triton decode | 95.71 / 71.05 / 47.17 | 44.65 s | +0.77% [−0.49%, +1.92%] |
+| `turboquant_k8v4`, V not rotated, XMX decode | 95.38 / 83.05 / 71.94 | 44.64 s | same as above |
+| `turboquant_k8v4`, defaults | 90.04 / 78.93 / 68.69 | 44.90 s | −0.33% [−1.10%, +0.44%] |
+| `turboquant_4bit_nc`, V not rotated | 87.37 / 72.45 / 60.64 | | +0.80% [−0.33%, +1.90%] |
+| `turboquant_4bit_nc`, defaults | 83.87 / 70.01 / 58.84 | 45.08 s | −0.01% [−0.72%, +0.71%] |
+
+- The XMX decode kernel is +52% at 32K against vLLM's Triton kernel (71.94 against 47.17 tok/s, V not rotated in both). At 128K it is 48.86 against 20.13 tok/s.
+- Rotating V costs 4.5% to 5.6% of decode and lowers PPL by 1.09% on `k8v4` (CI excludes 0) and 0.80% on `4bit_nc`. It is on by default because the unrotated CI reaches +1.9% against BF16.
+- TTFT at 32K drops from 181.5 s to about 45 s. BF16 KV runs on vLLM's `TRITON_ATTN` backend for this model and compressed KV runs on this plugin's prefill path, so this compares two attention implementations, not two KV formats.
+- Compressed KV does not add capacity on Gemma-4. At a 262,144-token maximum, BF16 holds 447,574 tokens and `k8v4` 278,859 (vLLM's own count, same 10.2 GiB). vLLM 0.31 keeps the first two and last two layers at BF16 for TurboQuant, and layer 29 is a full-attention layer; why the total shrinks has not been isolated. Use compressed KV on Gemma-4 for speed at depth, not for context.
+
+**Qwen3.8-27B** (hybrid linear attention; vLLM keeps no boundary layers at BF16 here):
+
+| KV cache | KV tokens at 32K max | Decode tok/s at 0K / 8K / 32K | TTFT at 32K | PPL vs BF16 KV |
+|---|---:|---:|---:|---:|
+| BF16 (`auto`) | 96,779 | 31.92 / 30.61 / 28.19 | 15.58 s | reference |
+| `turboquant_k8v4`, defaults | 227,651 | 31.22 / 29.70 / 26.01 | 16.85 s | +0.06% [−0.09%, +0.22%] |
+| `turboquant_4bit_nc`, defaults | 313,636 | 30.74 / 27.66 / 21.37 | 16.97 s | −0.10% [−0.28%, +0.08%] |
+
+**Nanbeige4.3-33B**: BF16 KV does not fit 32K on one card (6.5 GiB needed, 4.51 GiB free; vLLM's limit is 22,720 tokens). The BF16 reference below ran at a 16K maximum:
+
+| KV cache | Decode tok/s at 0K / 8K / 32K | TTFT at 32K | PPL vs BF16 KV |
+|---|---:|---:|---:|
+| BF16 (`auto`), 16K max | 28.42 / 25.95 / — | — | reference |
+| `turboquant_k8v4`, defaults | 26.99 / 23.96 / 18.25 | 25.92 s | +0.16% [−0.21%, +0.55%] |
+| `turboquant_4bit_nc`, V not rotated | 26.65 / 21.67 / 14.01 | 26.08 s | +0.71% [+0.29%, +1.14%] |
+| `turboquant_4bit_nc`, defaults | 26.00 / 21.30 / 13.79 | 26.33 s | +0.26% [−0.16%, +0.68%] |
+
+**Long context, one B70.** One request, 256 greedy tokens (needle tests: 24), n=1:
+
+| Model, KV, max context | Depth | Decode tok/s | TTFT | Needle |
+|---|---:|---:|---:|---|
+| Gemma-4, BF16, 262,144 | 128K | 23.72 | 3,288 s | not run |
+| Gemma-4, `k8v4` defaults, 262,144 | 128K | 48.86 | 714.6 s | found at 32K and 128K |
+| Gemma-4, `k8v4` defaults, 262,144 | 262,016 | 45.24 (24 tokens) | 2,948.8 s | found |
+| Gemma-4, `k8v4`, Triton decode, 262,144 | 128K | 20.13 | 713.0 s | |
+| Qwen3.8-27B, `4bit_nc` defaults, 262,144 | 128K | 10.94 | 117.7 s | found at 32K, 128K and 262,044 (prompt 261,950, TTFT 367.9 s) |
+| Nanbeige4.3-33B, `4bit_nc` defaults, 65,536 | 65,020 | 9.35 | 76.5 s | found at 32K and 65,342 (TTFT 77.5 s) |
+
+**Reproducibility.** Inside one boot, served scores are bit-identical (Qwen3.8-27B, `turboquant_4bit_nc`, two passes, every position). Across boots they can change at every position, including positions that never read the cache: five Qwen3.8-27B `turboquant_4bit_nc` boots gave five WikiText-2 PPL values from 7.88349 to 7.89234, and vLLM's own TurboQuant backend (`HF_INT4_G16_XE2_TQ_ATTN=0`) varies the same way. Two Qwen3.8-27B `turboquant_k8v4` boots agreed to 5 decimals but differed at 41 of 32,760 positions, one of two Nanbeige4.3-33B `turboquant_k8v4` boots differed at almost every position, and Gemma-4-26B-A4B repeat boots (BF16 KV and `k8v4`) matched at every position. Something set at boot changes; the cause has not been found. Every boot stayed inside the CIs above, so compare KV dtypes with paired CIs, not by bit equality of single boots.
+
+**Per-item battery.** 26 greedy items (exact answers, code, 12 tool-call round trips, multi-turn, logprob probes), short prompts, one fresh boot per arm with the model's tool parser:
+
+| Model | BF16 KV | `turboquant_k8v4` | `turboquant_4bit_nc` |
+|---|---:|---:|---:|
+| Gemma-4-26B-A4B | 20/26 | 19/26 (2 broken, 1 fixed) | 18/26 (2 broken) |
+| Qwen3.8-27B | 22/26 | 22/26 (no change) | 22/26 (no change) |
+| Nanbeige4.3-33B (BF16 at 16K) | 21/26 | 20/26 (1 broken) | 21/26 (no change) |
+
+Every broken item still makes the exact tool call. On Gemma-4 the follow-up text leaves out a required value; on Nanbeige it writes `1,330.12` where the grader wants `1330.12`. Logprob probes agree on the top token at 8 of 8 positions in every pair. On Gemma-4 the BF16 arm runs vLLM's `TRITON_ATTN` and the TurboQuant arms run this plugin's backend, so that diff covers both changes. Receipts for every number in this section: [Gemma-4](https://github.com/SergiioB/intel-arc-pro-b70-inference-cookbook/blob/master/results/gemma4-26b-a4b/hf-int4-g16-v050-20261202/SUMMARY.md), [Qwen3.8](https://github.com/SergiioB/intel-arc-pro-b70-inference-cookbook/blob/master/results/qwen38-27b/hf-int4-g16-v050-20261202/SUMMARY.md), [Nanbeige4.3](https://github.com/SergiioB/intel-arc-pro-b70-inference-cookbook/blob/master/results/nanbeige43-33b/hf-int4-g16-v050-20261202/SUMMARY.md).
+
+### Recommended KV cache per model
+
+| Model | KV cache | Why |
+|---|---|---|
+| Gemma-4-26B-A4B | `turboquant_k8v4` | Decode 1.7× at 32K and 2.1× at 128K over BF16; BF16 holds more tokens if you need them. |
+| Qwen3.8-27B | `turboquant_k8v4`; `turboquant_4bit_nc` only past what `k8v4` holds | `k8v4` holds 227,651 tokens (counted at a 32K maximum; a 262K `k8v4` boot was not tried) at 7.7% decode cost; `4bit_nc` served 262,144 but decodes 24% slower than BF16 KV at 32K (18% slower than `k8v4`). |
+| Nanbeige4.3-33B | `turboquant_k8v4` | BF16 stops at 22,720 tokens on one card. |
 
 ## Test
 
