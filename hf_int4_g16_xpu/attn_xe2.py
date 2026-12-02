@@ -46,10 +46,7 @@ from vllm.v1.attention.backends.turboquant_attn import (
     TurboQuantMetadata,
     TurboQuantMetadataBuilder,
 )
-from vllm.v1.attention.backends.utils import (
-    compute_mm_prefix_range_tensor,
-    split_decodes_and_prefills,
-)
+from vllm.v1.attention.backends.utils import split_decodes_and_prefills
 from vllm.v1.attention.ops.triton_decode_attention import _fwd_kernel_stage2
 from vllm.v1.attention.ops.triton_turboquant_decode import (
     _tq_full_dequant_kv,
@@ -489,15 +486,7 @@ def _update_gqa_lse_masked(
         scores = softcap * torch.tanh(scores / softcap)
     scores = scores.view(Hk, rep, qt, kt)
 
-    dist = q_pos[:, None] - k_pos[None, :]  # (qt, kt)
-    visible = dist >= 0
-    if mm_ranges:
-        for lo, hi in mm_ranges:
-            in_q = (q_pos >= lo) & (q_pos < hi)
-            in_k = (k_pos >= lo) & (k_pos < hi)
-            visible = visible | (in_q[:, None] & in_k[None, :])
-    if sliding_window is not None:
-        visible = visible & (dist < sliding_window)
+    visible = _prefill_visibility(q_pos, k_pos, sliding_window, mm_ranges)
 
     vis4 = visible.view(1, 1, qt, kt)
     scores.masked_fill_(~vis4, float("-inf"))
@@ -513,10 +502,37 @@ def _update_gqa_lse_masked(
     m_acc.copy_(nm)
 
 
+def _prefill_visibility(
+    q_pos: torch.Tensor,
+    k_pos: torch.Tensor,
+    sliding_window: int | None,
+    mm_ranges: list[tuple[int, int]] | None,
+) -> torch.Tensor:
+    """(qt, kt) mask: causal, plus bidirectional pairs inside one multimodal range, inside the window.
+
+    vLLM's ``mm_req_doc_ranges`` are inclusive ``(start, end)`` pairs, valid when ``start < end``
+    (``gpu_model_runner`` builds ``(offset, offset + length - 1)``; the Triton kernel tests
+    ``<= end``).  The window bounds every pair, matching vLLM's Gemma-4 rule
+    (``mm_prefix_clamp_sliding_window``).  For models without that rule vLLM drops ranges wider than
+    the window before they reach a backend, so both rules give the same mask here.
+    """
+    dist = q_pos[:, None] - k_pos[None, :]
+    visible = dist >= 0
+    if mm_ranges:
+        for lo, hi in mm_ranges:
+            if lo >= hi:
+                continue
+            in_q = (q_pos >= lo) & (q_pos <= hi)
+            in_k = (k_pos >= lo) & (k_pos <= hi)
+            visible = visible | (in_q[:, None] & in_k[None, :])
+    if sliding_window is not None:
+        visible = visible & (dist < sliding_window)
+    return visible
+
+
 @dataclass
 class Xe2TurboQuantMetadata(TurboQuantMetadata):
     mm_prefix_range: dict[int, list[tuple[int, int]]] | None = None
-    mm_prefix_range_tensor: torch.Tensor | None = None
 
 
 class Xe2TurboQuantMetadataBuilder(TurboQuantMetadataBuilder):
@@ -563,10 +579,6 @@ class Xe2TurboQuantMetadataBuilder(TurboQuantMetadataBuilder):
             cam, decode_threshold=self.reorder_batch_threshold
         )
         mm_ranges = getattr(cam, "mm_req_doc_ranges", None)
-        mm_tensor = None
-        if mm_ranges is not None:
-            num_reqs = cam.seq_lens.shape[0]
-            mm_tensor = compute_mm_prefix_range_tensor(mm_ranges, num_reqs, cam.seq_lens.device)
         return Xe2TurboQuantMetadata(
             seq_lens=cam.seq_lens,
             slot_mapping=cam.slot_mapping,
@@ -581,7 +593,6 @@ class Xe2TurboQuantMetadataBuilder(TurboQuantMetadataBuilder):
             query_start_loc_cpu=cam.query_start_loc_cpu,
             seq_lens_cpu=cam.seq_lens_cpu_upper_bound,
             mm_prefix_range=mm_ranges,
-            mm_prefix_range_tensor=mm_tensor,
         )
 
 
@@ -615,6 +626,11 @@ class Xe2TurboQuantAttentionImpl(TurboQuantAttentionImpl):
             kv_sharing_target_layer_name=kv_sharing_target_layer_name,
             **kwargs,
         )
+        if self.sinks is not None:
+            raise NotImplementedError(
+                "hf_int4_g16: Xe2TurboQuantAttentionBackend does not implement attention sinks; "
+                "set HF_INT4_G16_XE2_TQ_ATTN=0 to use vLLM's TurboQuant backend for this model"
+            )
         self.sliding_window: int | None = _normalize_sliding_window(sliding_window)
         self.logits_soft_cap: float = float(logits_soft_cap or 0.0)
         self._chunk_kv: int = _chunk_kv_for_head_dim(self.head_size)
@@ -639,8 +655,6 @@ class Xe2TurboQuantAttentionImpl(TurboQuantAttentionImpl):
             return False
         # vLLM 0.31.0 TurboQuantConfig has no QJL stage, so 4-bit MSE keys are the whole non-FP8 key format.
         if not (self.tq_config.key_fp8 or self.tq_config.key_mse_bits == 4):
-            return False
-        if self.sinks is not None:
             return False
         if kv_cache.dtype != torch.uint8 or kv_cache.stride(3) != 1:
             return False
@@ -737,6 +751,7 @@ class Xe2TurboQuantAttentionImpl(TurboQuantAttentionImpl):
                 num_splits = max(self.max_num_kv_splits, 64)
             else:
                 num_splits = self.max_num_kv_splits
+            num_splits = max(1, min(int(num_splits), 256))
             out = native_l0.tq_decode_xmx_native(
                 query=q_in,
                 kv_cache=kv_cache,
@@ -783,6 +798,12 @@ class Xe2TurboQuantAttentionImpl(TurboQuantAttentionImpl):
     def _get_dequant_scratch(
         self, device: torch.device, Hk: int, n_deq: int, D: int
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        if is_workspace_manager_initialized():
+            k_buf, v_buf = current_workspace_manager().get_simultaneous(
+                ((1, Hk, n_deq, D), torch.float16),
+                ((1, Hk, n_deq, D), torch.float16),
+            )
+            return k_buf, v_buf
         bufs = getattr(self, "_deq_scratch", None)
         if bufs is None or bufs[0].device != device or bufs[0].shape[2] < n_deq or bufs[0].shape[1] != Hk:
             cap = max(n_deq, self._chunk_kv + 64)
@@ -795,6 +816,12 @@ class Xe2TurboQuantAttentionImpl(TurboQuantAttentionImpl):
     def _get_native_dequant_scratch(
         self, device: torch.device, Hk: int, n_deq: int, D: int, dtype: torch.dtype
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        if is_workspace_manager_initialized():
+            k_out, v_out = current_workspace_manager().get_simultaneous(
+                ((Hk, n_deq, D), dtype),
+                ((Hk, n_deq, D), dtype),
+            )
+            return k_out, v_out
         need = Hk * n_deq * D
         bufs = getattr(self, "_native_deq_scratch", None)
         if bufs is None or bufs[0].device != device or bufs[0].dtype != dtype or bufs[0].numel() < need:
@@ -831,8 +858,10 @@ class Xe2TurboQuantAttentionImpl(TurboQuantAttentionImpl):
             and out_dtype in (torch.bfloat16, torch.float16)
             and self.tq_config.effective_value_quant_bits == 4
             and (self.tq_config.key_fp8 or self.tq_config.key_mse_bits == 4)
-            and D % 2 == 0
+            and D % 32 == 0
             and kv_cache.stride(3) == 1
+            and kv_cache.data_ptr() % 2 == 0
+            and all(kv_cache.stride(i) % 2 == 0 for i in (0, 1, 2))
         )
         if use_native_deq:
             k_out, v_out = self._get_native_dequant_scratch(kv_cache.device, Hk, n_deq, D, out_dtype)
@@ -1001,18 +1030,6 @@ class Xe2TurboQuantAttentionImpl(TurboQuantAttentionImpl):
             and not mm_map
         )
 
-        # Fast batch FlashAttention path for first-chunk causal full-attention with D <= 256.
-        if can_fa2 and attn_metadata.max_query_len == attn_metadata.max_seq_len:
-            return self._flash_attn_varlen(
-                q=query,
-                k=key,
-                v=value,
-                cu_seqlens_q=attn_metadata.query_start_loc,
-                cu_seqlens_k=attn_metadata.query_start_loc,
-                max_seqlen_q=attn_metadata.max_query_len,
-                max_seqlen_k=attn_metadata.max_query_len,
-            )
-
         qsl = (
             attn_metadata.query_start_loc_cpu.tolist()
             if attn_metadata.query_start_loc_cpu is not None
@@ -1024,6 +1041,19 @@ class Xe2TurboQuantAttentionImpl(TurboQuantAttentionImpl):
             else attn_metadata.seq_lens.tolist()
         )
         num_reqs = len(qsl) - 1
+        # Fast batch FlashAttention path for first-chunk causal full-attention with D <= 256:
+        # only when every request's whole sequence is in this step (no cached prefix anywhere).
+        if can_fa2 and all(int(qsl[i + 1]) - int(qsl[i]) == int(seq_lens_list[i]) for i in range(num_reqs)):
+            return self._flash_attn_varlen(
+                q=query,
+                k=key,
+                v=value,
+                cu_seqlens_q=attn_metadata.query_start_loc,
+                cu_seqlens_k=attn_metadata.query_start_loc,
+                max_seqlen_q=attn_metadata.max_query_len,
+                max_seqlen_k=attn_metadata.max_query_len,
+            )
+
         output = torch.zeros((N, Hq, D), device=query.device, dtype=query.dtype)
         Pi_half = getattr(layer, "_tq_Pi_half", Pi.to(torch.float16))
         rep = Hq // Hk

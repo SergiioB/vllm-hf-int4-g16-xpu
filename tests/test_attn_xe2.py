@@ -53,8 +53,8 @@ def _ref_attention(q, k, v, scale, sliding_window=None, softcap=0.0, mm_ranges=N
     dist = qp[:, None] - kp[None, :]
     vis = dist >= 0
     if mm_ranges:
-        for lo, hi in mm_ranges:
-            vis = vis | (((qp >= lo) & (qp < hi))[:, None] & ((kp >= lo) & (kp < hi))[None, :])
+        for lo, hi in mm_ranges:  # inclusive, as vLLM builds them
+            vis = vis | (((qp >= lo) & (qp <= hi))[:, None] & ((kp >= lo) & (kp <= hi))[None, :])
     if sliding_window is not None:
         vis = vis & (dist < sliding_window)
     scores = scores.masked_fill(~vis.unsqueeze(0), float("-inf"))
@@ -522,3 +522,81 @@ def test_xmx_tq_decode_batched_sequences_match_fp32_reference(
         cos_ref = F.cosine_similarity(outs["1"][i].flatten(), ref.flatten(), dim=0).item()
         assert rel_x < 3e-3, f"{preset} D={head_dim} row {i} len={lens[i]} xmx vs triton rel={rel_x:.3e}"
         assert cos_ref > 0.98, f"{preset} D={head_dim} row {i} len={lens[i]} cos vs fp32 ref={cos_ref:.4f}"
+
+
+def test_mm_ranges_are_inclusive_like_vllm():
+    """vLLM builds (offset, offset + length - 1); the last image token must see the first and back."""
+    from hf_int4_g16_xpu.attn_xe2 import _prefill_visibility
+
+    pos = torch.arange(0, 8, dtype=torch.int32)
+    vis = _prefill_visibility(pos, pos, None, [(2, 5)])
+    assert bool(vis[2, 5]) and bool(vis[5, 2])      # both ends of the range are inside it
+    assert not bool(vis[2, 6])                      # one past the end stays causal
+    assert not bool(_prefill_visibility(pos, pos, None, [(3, 3)])[3, 4])  # start == end is empty
+    # Gemma-4 rule: the window bounds a pair even inside one range.
+    win = _prefill_visibility(pos, pos, 2, [(0, 7)])
+    assert bool(win[0, 7]) and not bool(win[7, 0])
+
+
+def test_attention_sinks_are_refused_not_dropped():
+    with pytest.raises(NotImplementedError, match="HF_INT4_G16_XE2_TQ_ATTN=0"):
+        Xe2TurboQuantAttentionImpl(
+            num_heads=8, head_size=128, scale=1.0, num_kv_heads=2,
+            kv_cache_dtype="turboquant_k8v4", sinks=torch.zeros(8),
+        )
+
+
+@pytest.mark.skipif(not HAS_XPU, reason="requires XPU")
+def test_mixed_fresh_and_continuation_prefill_batch_reads_the_cached_prefix():
+    """Request 0 is a fresh 256-token prompt; request 1 continues after 128 cached tokens to the same
+    length, so max_query_len == max_seq_len although request 1 has a cached prefix."""
+    hq, hk, d, bs = 8, 2, 128, 16
+    l0, past1, q1 = 256, 128, 128
+    scale = 1.0 / math.sqrt(d)
+    impl = Xe2TurboQuantAttentionImpl(
+        num_heads=hq, head_size=d, scale=scale, num_kv_heads=hk, kv_cache_dtype="turboquant_k8v4",
+    )
+    per_req = l0 // bs + 1
+    kv_cache = torch.zeros((2 * per_req, hk, bs, impl.tq_config.slot_size_aligned), dtype=torch.uint8, device=DEV)
+    bt = torch.arange(2 * per_req, dtype=torch.int32, device=DEV).view(2, per_req)
+    layer = torch.nn.Module()
+    g = torch.Generator().manual_seed(9100)
+
+    def rnd(n, h):
+        return torch.randn((n, h, d), generator=g).bfloat16().to(DEV)
+
+    q0, k0, v0 = rnd(l0, hq), rnd(l0, hk), rnd(l0, hk)
+    qa, ka, va = rnd(past1 + q1, hq), rnd(past1 + q1, hk), rnd(past1 + q1, hk)
+    base1 = per_req * bs
+    prefix_slots = torch.arange(base1, base1 + past1, dtype=torch.int64, device=DEV)
+    impl.do_kv_cache_update(layer, ka[:past1].reshape(past1, -1), va[:past1].reshape(past1, -1), kv_cache, prefix_slots)
+
+    n = l0 + q1
+    q = torch.cat([q0, qa[past1:]]).reshape(n, -1)
+    k = torch.cat([k0, ka[past1:]]).reshape(n, -1)
+    v = torch.cat([v0, va[past1:]]).reshape(n, -1)
+    slots = torch.cat([
+        torch.arange(0, l0, dtype=torch.int64, device=DEV),
+        torch.arange(base1 + past1, base1 + past1 + q1, dtype=torch.int64, device=DEV),
+    ])
+    impl.do_kv_cache_update(layer, k, v, kv_cache, slots)
+    meta = Xe2TurboQuantMetadata(
+        seq_lens=torch.tensor([l0, past1 + q1], dtype=torch.int32, device=DEV),
+        slot_mapping=slots,
+        block_table=bt,
+        query_start_loc=torch.tensor([0, l0, n], dtype=torch.int32, device=DEV),
+        num_actual_tokens=n,
+        max_query_len=l0,
+        max_seq_len=l0,
+        is_prefill=True,
+        num_decodes=0,
+        num_decode_tokens=0,
+        query_start_loc_cpu=torch.tensor([0, l0, n], dtype=torch.int32),
+        seq_lens_cpu=torch.tensor([l0, past1 + q1], dtype=torch.int32),
+    )
+    out = impl.forward(layer, q, k, v, kv_cache, meta).view(n, hq, d)
+    ref0 = _ref_attention(q0, k0, v0, scale)
+    ref1 = _ref_attention(qa[past1:], ka, va, scale)
+    for got, ref, name in ((out[:l0], ref0, "fresh"), (out[l0:], ref1, "continuation")):
+        cos = F.cosine_similarity(got.float().flatten(), ref.float().flatten(), dim=0).item()
+        assert cos >= 0.985, f"{name} request cos={cos:.5f}"
