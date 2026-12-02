@@ -432,6 +432,9 @@ def test_biascorr_mode_off_passes_true_none(monkeypatch):
     """With HF_INT4_G16_BIASCORR_MODE=off the kernel gets a null bias_corr, not a zero tensor.
     The op applies the switch per call (a compiled graph keeps the tensor), so check the kernel."""
     import hf_int4_g16_xpu.native_l0 as nl
+    # Pin the route the spy watches: M=2 runs on the native W4A16 decode kernel.
+    monkeypatch.setenv("HF_INT4_G16_MODE", "w4a16")
+    monkeypatch.setenv("HF_INT4_G16_BACKEND", "native")
     monkeypatch.setenv("HF_INT4_G16_BIASCORR_MODE", "off")
     layer, payloads, ids = _blank_gate_up()
     for payload, sid in zip(payloads, ids):
