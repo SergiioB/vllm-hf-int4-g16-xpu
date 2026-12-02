@@ -10,6 +10,10 @@ import torch.nn.functional as F
 
 pytest.importorskip("vllm")
 pytest.importorskip("triton")
+from vllm.platforms import current_platform
+
+if not current_platform.is_xpu():
+    pytest.skip("Xe2TurboQuantAttentionBackend imports vLLM's XPU flash-attention", allow_module_level=True)
 
 from hf_int4_g16_xpu.attn_xe2 import (
     Xe2TurboQuantAttentionBackend,
