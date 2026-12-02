@@ -228,7 +228,7 @@ One B70 at 230 W, one request, 256 greedy output tokens, n=3 medians, 32K maximu
 | `turboquant_4bit_nc`, V not rotated | 87.37 / 72.45 / 60.64 | | +0.80% [−0.33%, +1.90%] |
 | `turboquant_4bit_nc`, defaults | 83.87 / 70.01 / 58.84 | 45.08 s | −0.01% [−0.72%, +0.71%] |
 
-- The XMX decode kernel is +52% at 32K against vLLM's Triton kernel (71.94 against 47.17 tok/s, V not rotated in both). At 128K it is 48.86 against 20.13 tok/s.
+- The XMX decode kernel is +52.5% at 32K against vLLM's Triton kernel (71.94 against 47.17 tok/s, V not rotated in both). At 128K it is 48.86 against 20.13 tok/s.
 - Rotating V costs 4.5% to 5.6% of decode and lowers PPL by 1.09% on `k8v4` (CI excludes 0) and 0.80% on `4bit_nc`. It is on by default because the unrotated CI reaches +1.9% against BF16.
 - TTFT at 32K drops from 181.5 s to about 45 s. BF16 KV runs on vLLM's `TRITON_ATTN` backend for this model and compressed KV runs on this plugin's prefill path, so this compares two attention implementations, not two KV formats.
 - Compressed KV does not add capacity on Gemma-4. At a 262,144-token maximum, BF16 holds 447,574 tokens and `k8v4` 278,859 (vLLM's own count, same 10.2 GiB). vLLM 0.31 keeps the first two and last two layers at BF16 for TurboQuant, and layer 29 is a full-attention layer; why the total shrinks has not been isolated. Use compressed KV on Gemma-4 for speed at depth, not for context.
@@ -261,7 +261,7 @@ One B70 at 230 W, one request, 256 greedy output tokens, n=3 medians, 32K maximu
 | Qwen3.8-27B, `4bit_nc` defaults, 262,144 | 128K | 10.94 | 117.7 s | found at 32K, 128K and 262,044 (prompt 261,950, TTFT 367.9 s) |
 | Nanbeige4.3-33B, `4bit_nc` defaults, 65,536 | 65,020 | 9.35 | 76.5 s | found at 32K and 65,342 (TTFT 77.5 s) |
 
-**Reproducibility.** Inside one boot, served scores are bit-identical (Qwen3.8-27B, `turboquant_4bit_nc`, two passes, every position). Across boots they can change at every position, including positions that never read the cache: five Qwen3.8-27B `turboquant_4bit_nc` boots gave five WikiText-2 PPL values from 7.88349 to 7.89234, and vLLM's own TurboQuant backend (`HF_INT4_G16_XE2_TQ_ATTN=0`) varies the same way. Two Qwen3.8-27B `turboquant_k8v4` boots agreed to 5 decimals but differed at 41 of 32,760 positions, one of two Nanbeige4.3-33B `turboquant_k8v4` boots differed at almost every position, and Gemma-4-26B-A4B repeat boots (BF16 KV and `k8v4`) matched at every position. Something set at boot changes; the cause has not been found. Every boot stayed inside the CIs above, so compare KV dtypes with paired CIs, not by bit equality of single boots.
+**Reproducibility.** Inside one boot, served scores repeat at every position (per-token NLL stored to 1e-5 nats; Qwen3.8-27B, `turboquant_4bit_nc`, two passes, every position). Across boots they can change at every position, including positions that never read the cache: five Qwen3.8-27B `turboquant_4bit_nc` boots gave five WikiText-2 PPL values from 7.88349 to 7.89234, and vLLM's own TurboQuant backend (`HF_INT4_G16_XE2_TQ_ATTN=0`) varies the same way. Two Qwen3.8-27B `turboquant_k8v4` boots agreed to 5 decimals but differed at 41 of 32,760 positions, one of two Nanbeige4.3-33B `turboquant_k8v4` boots differed at almost every position, and Gemma-4-26B-A4B repeat boots (BF16 KV and `k8v4`) matched at every position. Something set at boot changes; the cause has not been found. Every boot stayed inside the CIs above, so compare KV dtypes with paired CIs, not by bit equality of single boots.
 
 **Per-item battery.** 26 greedy items (exact answers, code, 12 tool-call round trips, multi-turn, logprob probes), short prompts, one fresh boot per arm with the model's tool parser:
 
@@ -274,6 +274,8 @@ One B70 at 230 W, one request, 256 greedy output tokens, n=3 medians, 32K maximu
 Every broken item still makes the exact tool call. On Gemma-4 the follow-up text leaves out a required value; on Nanbeige it writes `1,330.12` where the grader wants `1330.12`. Logprob probes agree on the top token at 8 of 8 positions in every pair. On Gemma-4 the BF16 arm runs vLLM's `TRITON_ATTN` and the TurboQuant arms run this plugin's backend, so that diff covers both changes. Receipts for every number in this section: [Gemma-4](https://github.com/SergiioB/intel-arc-pro-b70-inference-cookbook/blob/master/results/gemma4-26b-a4b/hf-int4-g16-v050-20261202/SUMMARY.md), [Qwen3.8](https://github.com/SergiioB/intel-arc-pro-b70-inference-cookbook/blob/master/results/qwen38-27b/hf-int4-g16-v050-20261202/SUMMARY.md), [Nanbeige4.3](https://github.com/SergiioB/intel-arc-pro-b70-inference-cookbook/blob/master/results/nanbeige43-33b/hf-int4-g16-v050-20261202/SUMMARY.md).
 
 ### Recommended KV cache per model
+
+These come from one campaign on one B70 with greedy decoding. The cookbook publishes them as a candidate route: per-cell telemetry, model-card sampling, mean and tail KLD and boot-to-boot repeatability are still open.
 
 | Model | KV cache | Why |
 |---|---|---|
@@ -299,6 +301,8 @@ docker run --rm --network none -v "$PWD":/work -w /work -e PYTHONPATH=/work \
 The 0.3.0 chain: `python3 -m pytest tests -q` inside the image above with one B70 passed through gave 825 passed, 0 failed, 0 skipped in 371 s (88 of them need no GPU). New or changed GPU tests in 0.3.0: M = 1 to 8 decode against the Triton path, row-by-row M-invariance of the fused decode kernels (K = 256, 640, 22016), the wide-K oracle tests (K = 17536, 19968, 22016), both zebins admitted once, XPU-graph replay at M = 5 and 16, and an INT32 saturation test (all activations 127 or -128, all weights `q*u = -128`, `K = 131008`, exact sum).
 
 The 0.4.0 check, no GPU: `pytest tests -q` in the image above with `--cpuset-cpus` one core and no `/dev/dri` gave 220 passed, 743 skipped (0.3.0 baseline for the same call: 140 passed, 743 skipped; the 80 new tests are the `--min-expert-tokens auto`, resume-pin and embedding-scale tests, the DFlash2 layer-offset tests and the draft-head tests). The skips are the GPU tests. Dense Llama and Qwen3.5 quantize and export byte-identically to 0.3.0 (layer files, KL scoreboard, per-token KL, exported tensors, manifest), and a `python -O` quantize, export and verify gives the same bytes.
+
+The 0.5.0 check: `python3 -m pytest tests -q` inside the image above with one B70 passed through gave 1066 passed, 1 skipped, 0 failed in 516 s. Without a GPU the attention-backend tests skip, because vLLM's XPU flash-attention exists only on XPU.
 
 `bench_moe.py` measures one routed-expert layer, and `bench_moe_grouped.py` compares the pair path, the grouped path and vLLM's BF16 experts. `e2e_vllm_moe.py` converts tiny random MoE models, runs them in a full `vllm.LLM` engine with XPU graphs and with `--enforce-eager`, and scores both against an FP32 transformers model holding the dequantized weights. It needs the package installed.
 
