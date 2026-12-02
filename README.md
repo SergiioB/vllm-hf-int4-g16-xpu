@@ -302,7 +302,7 @@ The 0.3.0 chain: `python3 -m pytest tests -q` inside the image above with one B7
 
 The 0.4.0 check, no GPU: `pytest tests -q` in the image above with `--cpuset-cpus` one core and no `/dev/dri` gave 220 passed, 743 skipped (0.3.0 baseline for the same call: 140 passed, 743 skipped; the 80 new tests are the `--min-expert-tokens auto`, resume-pin and embedding-scale tests, the DFlash2 layer-offset tests and the draft-head tests). The skips are the GPU tests. Dense Llama and Qwen3.5 quantize and export byte-identically to 0.3.0 (layer files, KL scoreboard, per-token KL, exported tensors, manifest), and a `python -O` quantize, export and verify gives the same bytes.
 
-The 0.5.0 check: `python3 -m pytest tests -q` inside the image above with one B70 passed through gave 1066 passed, 1 skipped, 0 failed in 516 s. Without a GPU the attention-backend tests skip, because vLLM's XPU flash-attention exists only on XPU.
+The 0.5.0 check: `python3 -m pytest tests -q` inside the image above with one B70 passed through gave 1067 passed, 1 skipped, 0 failed in 500 s. With no `/dev/dri` and one CPU core: 232 passed, 797 skipped. Without a GPU the attention-backend tests skip, because vLLM's XPU flash-attention exists only on XPU.
 
 `bench_moe.py` measures one routed-expert layer, and `bench_moe_grouped.py` compares the pair path, the grouped path and vLLM's BF16 experts. `e2e_vllm_moe.py` converts tiny random MoE models, runs them in a full `vllm.LLM` engine with XPU graphs and with `--enforce-eager`, and scores both against an FP32 transformers model holding the dequantized weights. It needs the package installed.
 
