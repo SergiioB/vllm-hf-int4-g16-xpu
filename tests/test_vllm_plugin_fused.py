@@ -429,7 +429,9 @@ def test_row_parallel_skip_bias_add_defers_model_bias_but_not_correction(monkeyp
 
 
 def test_biascorr_mode_off_passes_true_none(monkeypatch):
-    import hf_int4_g16_xpu.vllm_plugin as vp
+    """With HF_INT4_G16_BIASCORR_MODE=off the kernel gets a null bias_corr, not a zero tensor.
+    The op applies the switch per call (a compiled graph keeps the tensor), so check the kernel."""
+    import hf_int4_g16_xpu.native_l0 as nl
     monkeypatch.setenv("HF_INT4_G16_BIASCORR_MODE", "off")
     layer, payloads, ids = _blank_gate_up()
     for payload, sid in zip(payloads, ids):
@@ -437,15 +439,17 @@ def test_biascorr_mode_off_passes_true_none(monkeypatch):
     layer = layer.to(DEV)
     layer.quant_method.process_weights_after_loading(layer)
     seen = []
-    real = vp.hf_int4_g16_linear
-    def spy(*args, **kwargs):
-        seen.append(kwargs.get("bias_corr", "missing"))
-        return real(*args, **kwargs)
-    monkeypatch.setattr(vp, "hf_int4_g16_linear", spy)
+    real = nl.decode_native
+    def spy(x, signs, q, u, d, bias_corr=None, **kwargs):
+        seen.append(bias_corr)
+        return real(x, signs, q, u, d, bias_corr, **kwargs)
+    monkeypatch.setattr(nl, "decode_native", spy)
     x = torch.randn((2, 256), device=DEV, dtype=torch.bfloat16)
     layer.quant_method.apply(layer, x)
+    monkeypatch.setenv("HF_INT4_G16_BIASCORR_MODE", "default")
+    layer.quant_method.apply(layer, x)
     torch.xpu.synchronize()
-    assert seen and seen[0] is None
+    assert len(seen) == 2 and seen[0] is None and seen[1] is not None
 
 
 def _write_admission_fixture(tmp_path, qc, index_keys, n: int = 256, k: int = 256,
