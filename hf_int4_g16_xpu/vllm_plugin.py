@@ -50,7 +50,7 @@ from .moe_admission import (
     is_expert_packed_name,
     parse_moe_manifest,
 )
-from .ops import FROM_ENV, decode_max_m, env_backend, env_choice, env_linear_mode, hf_int4_g16_linear
+from .ops import FROM_ENV, decode_max_m, env_backend, env_biascorr_mode, env_linear_mode, hf_int4_g16_linear
 
 logger = init_logger("vllm.hf_int4_g16_xpu")
 
@@ -65,7 +65,7 @@ _INT_FIELDS = ("group_size", "hadamard_block", "had_seed")
 
 
 def biascorr_mode() -> str:
-    return env_choice("HF_INT4_G16_BIASCORR_MODE", "default", {"default", "off", "neg_zero"})
+    return env_biascorr_mode()
 
 
 def linear_mode() -> str:
@@ -565,7 +565,7 @@ class HFInt4G16Config(QuantizationConfig):
                         sum(any(p.bias_corr for p in m.projections.values()) for m in moe_modules.values()))
         logger.info("hf_int4_g16: %d quantized linear modules (%d with bias_corr); biascorr_mode=%s mode=%s backend=%s",
                     len(found), sum(1 for v in found.values() if v.get("bias_corr")),
-                    biascorr_mode(), linear_mode(), os.environ.get("HF_INT4_G16_BACKEND", "auto"))
+                    biascorr_mode(), linear_mode(), env_backend())
 
     def _module_block_error(self, meta: dict[str, Any], k: int) -> str | None:
         """Why a dense manifest entry's Hadamard block disagrees with its width, if it does."""
@@ -681,7 +681,7 @@ class HFInt4G16Config(QuantizationConfig):
 
             method = HFInt4G16MoEMethod(
                 layer.moe_config, module, namespace, self.had_seed,
-                biascorr_mode(), linear_mode(), os.environ.get("HF_INT4_G16_BACKEND", "auto"), self,
+                biascorr_mode(), linear_mode(), env_backend(), self,
             )
             self.coverage.claimed_moe.add(namespace)
             return method
@@ -1048,10 +1048,10 @@ class HFInt4G16LinearMethod(LinearMethodBase):
     def apply(self, layer, x: torch.Tensor, bias: torch.Tensor | None = None):
         _require_complete_coverage(self.config)
         bc = None
-        if layer.hf_has_bias_corr and layer.hf_biascorr_mode != "off":
+        if layer.hf_has_bias_corr:
             # RowParallelLinear output is reduced across ranks.  rank 0 alone owns
             # the additive correction, exactly like vLLM's native bias handling.
-            # mode=off is a true null pointer, not a zero-filled tensor.
+            # HF_INT4_G16_BIASCORR_MODE=off is applied inside the op, per call.
             if not isinstance(layer, RowParallelLinear) or int(getattr(layer, "tp_rank", 0)) == 0:
                 bc = layer.bias_corr
         # A row-sharded TP>1 layer may not use per-rank local-amax W4A8: the
