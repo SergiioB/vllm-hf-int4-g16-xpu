@@ -1075,7 +1075,12 @@ class HFInt4G16LinearMethod(LinearMethodBase):
 
 def register():
     """vllm.general_plugins entry point (registers quantization config + Xe2 attention backend)."""
-    from .attn_xe2 import register_xe2_attention_backend
+    from vllm.platforms import current_platform
 
-    register_xe2_attention_backend()
+    # attn_xe2 imports vLLM's XPU flash-attention, which exists only on XPU, and its backend
+    # would replace TURBOQUANT for every platform.
+    if current_platform.is_xpu():
+        from .attn_xe2 import register_xe2_attention_backend
+
+        register_xe2_attention_backend()
     return None
