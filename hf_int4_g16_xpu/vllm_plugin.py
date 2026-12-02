@@ -16,6 +16,7 @@ from typing import Any
 import torch
 from torch.nn import Parameter
 
+from vllm.distributed import tensor_model_parallel_all_gather
 from vllm.logger import init_logger
 from vllm.model_executor.layers.linear import (
     LinearBase,
@@ -716,20 +717,40 @@ class HFInt4G16LinearMethod(LinearMethodBase):
         del extra_weight_attrs
         k = int(input_size_per_partition)
         n = int(sum(output_partition_sizes))
+        tp_size = int(getattr(layer, "tp_size", 1))
+        tp_rank = int(getattr(layer, "tp_rank", 0))
         try:
             block = had_block_for_k(int(input_size))
         except ValueError as e:
             raise ValueError(f"hf_int4_g16: global input {e}") from e
+        row_rebalance = False
+        k_offset = tp_rank * k if isinstance(layer, RowParallelLinear) and tp_size > 1 else 0
         if k % block:
-            raise ValueError(
-                f"hf_int4_g16: input partition K={k} must align to the Had{block} blocks of global K={input_size}"
+            n_blocks = int(input_size) // block
+            can_rebalance = (
+                isinstance(layer, RowParallelLinear)
+                and tp_size > 1
+                and n_blocks >= tp_size
+                and bool(getattr(layer, "reduce_results", True))
             )
-        tp_size = int(getattr(layer, "tp_size", 1))
+            if not can_rebalance:
+                raise ValueError(
+                    f"hf_int4_g16: input partition K={k} must align to the Had{block} blocks of global K={input_size}"
+                )
+            base_blocks, rem_blocks = divmod(n_blocks, tp_size)
+            local_blocks = base_blocks + (1 if tp_rank < rem_blocks else 0)
+            start_block = tp_rank * base_blocks + min(tp_rank, rem_blocks)
+            k = local_blocks * block
+            k_offset = start_block * block
+            row_rebalance = True
 
         layer.hf_output_sizes = list(output_partition_sizes)
         layer.hf_offsets = [sum(output_partition_sizes[:i]) for i in range(len(output_partition_sizes) + 1)]
         layer.hf_input_size = int(input_size)
-        layer.hf_input_size_per_partition = int(input_size_per_partition)
+        layer.hf_input_size_per_partition = int(k)
+        layer.hf_k_offset = int(k_offset)
+        layer.hf_had_block = int(block)
+        layer.hf_row_rebalance = bool(row_rebalance)
         layer.hf_loaded_members = set()  # legacy diagnostic; authoritative coverage is hf_loaded_shards
         layer.hf_loaded_shards = set()
         layer.hf_processed = False
@@ -860,7 +881,7 @@ class HFInt4G16LinearMethod(LinearMethodBase):
             return w
         factor = 8 if kind == "q_pack" else 64
         rows = layer.hf_input_size_per_partition // factor
-        start = int(layer.tp_rank) * rows
+        start = int(layer.hf_k_offset) // factor
         if w.shape[0] < start + rows:
             raise ValueError(f"hf_int4_g16: row-parallel {kind} input shard overflow {tuple(w.shape)}")
         return w.narrow(0, start, rows)
@@ -1029,12 +1050,7 @@ class HFInt4G16LinearMethod(LinearMethodBase):
             if not p.is_contiguous():
                 p.data = p.data.contiguous()
 
-        tp_size = int(getattr(layer, "tp_size", 1))
-        rank = int(getattr(layer, "tp_rank", 0))
-        if isinstance(layer, RowParallelLinear) and tp_size > 1:
-            offset = rank * layer.hf_input_size_per_partition
-        else:
-            offset = 0
+        offset = int(getattr(layer, "hf_k_offset", 0))
         full = signs_for_k(layer.hf_input_size, self.config.had_seed, "cpu")
         signs = full[offset:offset + k_local].contiguous()
         if signs.numel() != k_local:
@@ -1059,12 +1075,21 @@ class HFInt4G16LinearMethod(LinearMethodBase):
         # silently become rank-partition dependent.  W4A16 remains exact under
         # block-wise row partitioning because the Hadamard blocks do not cross
         # shard boundaries.
+        if getattr(layer, "hf_row_rebalance", False):
+            # Activation K_part split a Hadamard block (e.g., Gemma-4 dense mlp
+            # K=2112 under TP=2 -> 1056 % 64 = 32).  Gather full K and slice
+            # whole Hadamard blocks per rank; RowParallelLinear all-reduces the
+            # exact partial sums.
+            x_full = tensor_model_parallel_all_gather(x, dim=-1)
+            k0 = int(layer.hf_k_offset)
+            x = x_full[..., k0:k0 + int(layer.hf_input_size_per_partition)].contiguous()
         # Row-parallel TP is fixed by the parallel config (part of vLLM's cache key);
         # everything else resolves the env inside the op, see ops.FROM_ENV.
         mode = "w4a16" if isinstance(layer, RowParallelLinear) and int(getattr(layer, "tp_size", 1)) > 1 else FROM_ENV
         return hf_int4_g16_linear(
             x, layer.q_pack, layer.u_pack, layer.d_row, layer.hf_signs,
             bias=bias, bias_corr=bc, backend=FROM_ENV, mode=mode,
+            had_block=int(getattr(layer, "hf_had_block", 0)),
         )
 
 
