@@ -49,6 +49,29 @@ def _parse_decode_max_m(raw: str | None) -> int:
         f"{[str(a) for a in DECODE_MAX_M_ALLOWED]} (default {DECODE_MAX_M_DEFAULT})")
 
 
+MODE_ENV = "HF_INT4_G16_MODE"
+BACKEND_ENV = "HF_INT4_G16_BACKEND"
+# Sentinel for callers whose mode/backend comes from the process environment.  The
+# vLLM layer passes it so a compiled graph never holds the boot-time value as a
+# constant: vLLM's compile cache key does not cover plugin env vars.
+FROM_ENV = "env"
+
+
+def env_choice(name: str, default: str, choices: set[str]) -> str:
+    v = os.environ.get(name, default).strip().lower()
+    if v not in choices:
+        raise ValueError(f"hf_int4_g16: {name}={v!r}, expected one of {sorted(choices)}")
+    return v
+
+
+def env_linear_mode() -> str:
+    return env_choice(MODE_ENV, "w4a16", {"auto", "w4a16", "w4a8"})
+
+
+def env_backend() -> str:
+    return env_choice(BACKEND_ENV, "auto", {"auto", "native", "triton"})
+
+
 def decode_max_m() -> int:
     """Validated ``HF_INT4_G16_DECODE_MAX_M``: the largest M that ``mode='auto'`` runs as W4A16 decode."""
     return _parse_decode_max_m(os.environ.get(DECODE_MAX_M_ENV))
@@ -164,6 +187,10 @@ def _linear2d_impl(
         raise ValueError(f"invalid had_block={had_block} for K={k}")
     if m == 0:
         return torch.empty((0, n), device=x.device, dtype=x.dtype)
+    if mode == FROM_ENV:
+        mode = env_linear_mode()
+    if backend == FROM_ENV:
+        backend = env_backend()
     if mode == "auto":
         mode = "w4a16" if m <= decode_max_m() else "w4a8"
     if mode not in ("w4a16", "w4a8"):

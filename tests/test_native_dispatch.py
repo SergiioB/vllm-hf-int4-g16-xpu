@@ -221,3 +221,23 @@ def test_moe_auto_fallback_is_reported_once_and_native_fails_closed(stubs, monke
         moe.moe_pair_gemm(x, ids, _experts(), backend="native")
     moe.moe_pair_gemm(x, ids, _experts(), backend="triton")
     assert len(log.messages) == 1
+
+
+def test_env_mode_and_backend_are_read_at_call_time(stubs, native_accepts_everything, monkeypatch):
+    """The vLLM layer passes ops.FROM_ENV, so a compiled graph that holds the call never
+    freezes the boot-time mode. vLLM 0.31 leaves plugin env vars out of its compile-cache
+    key, and a warm AOT cache replayed an earlier boot's HF_INT4_G16_MODE before this fix."""
+    ran, _ = stubs
+    x, qp, up, d, signs = _case(16, 128)
+    call = lambda: ops.hf_int4_g16_linear(x, qp, up, d, signs, backend=ops.FROM_ENV, mode=ops.FROM_ENV)
+    monkeypatch.setenv("HF_INT4_G16_MODE", "auto")
+    monkeypatch.setenv("HF_INT4_G16_BACKEND", "native")
+    call()
+    monkeypatch.setenv("HF_INT4_G16_MODE", "w4a16")
+    call()
+    monkeypatch.setenv("HF_INT4_G16_BACKEND", "triton")
+    call()
+    assert ran == ["native_w4a8", "native_w4a16_tile", "triton_w4a16"]
+    monkeypatch.setenv("HF_INT4_G16_MODE", "fp4")
+    with pytest.raises(ValueError, match="HF_INT4_G16_MODE"):
+        call()
