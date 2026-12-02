@@ -7,7 +7,7 @@ All official measurements in this repository were run on **one host with 2× Int
 - **4× / 8× Arc Pro B70 (`BMG-G31`)** — dense `TP=2/4/8`, high-concurrency batching, and large models
 - **Independent 1× B70 reproductions** — confirming stranger reproducibility on different hosts, kernels, and Linux distributions
 
-**Negative results, OOMs, driver quirks, and partial runs are just as valuable as passes.** Open a PR into [`community-reports/`](../community-reports/README.md) (or open a [Community Hardware Report issue](https://github.com/SergiioB/vllm-hf-int4-g16-xpu/issues/new?template=community-hardware-report.md)) and we will review and merge it into the hardware compatibility table.
+**Negative results, OOMs, driver quirks, and partial runs are just as valuable as passes.** Open a PR into [`community-reports/`](../community-reports/README.md) on `SergiioB/vllm-hf-int4-g16-xpu` (or open a [Community Hardware Report issue](https://github.com/SergiioB/vllm-hf-int4-g16-xpu/issues/new?template=community-hardware-report.md)) and we will review and merge it into the hardware compatibility table.
 
 ---
 
@@ -15,11 +15,23 @@ All official measurements in this repository were run on **one host with 2× Int
 
 ### 1. Start the pinned stock vLLM XPU container
 
+**Single-GPU (`TP=1`) or GPU pytest:**
 ```bash
 IMG="vllm/vllm-openai-xpu:v0.31.0@sha256:95ac815038c4b3537b173798bfe3b89bdf525a52bd653cd14d4deb01f1062be7"
-docker run --rm -it --device /dev/dri --ipc=host --network host \
-  --entrypoint bash "$IMG"
+docker run --rm -it --device /dev/dri --ipc=host --shm-size 8g --network host   --entrypoint bash "$IMG"
 ```
+
+**Multi-GPU (`TP=2 / 4 / 8`) — required Docker flags & oneCCL env vars:**
+```bash
+IMG="vllm/vllm-openai-xpu:v0.31.0@sha256:95ac815038c4b3537b173798bfe3b89bdf525a52bd653cd14d4deb01f1062be7"
+docker run --rm -it   --device /dev/dri:/dev/dri   -v /dev/dri/by-path:/dev/dri/by-path:ro   --ipc=host --shm-size 8g --cap-add SYS_PTRACE --network host   -e VLLM_WORKER_MULTIPROC_METHOD=spawn   -e CCL_SYCL_ALLREDUCE_SIMPLE_THRESHOLD=4294967296   -e CCL_SYCL_REDUCE_SCATTER_SIMPLE_THRESHOLD=4294967296   -e CCL_SYCL_ALLGATHERV_SIMPLE_THRESHOLD=4294967296   -e CCL_SYCL_ALLTOALL_TMP_BUF=1   -e CCL_KVS_IFACE=lo   -e FI_TCP_IFACE=lo   -e VLLM_HOST_IP=127.0.0.1   --entrypoint bash "$IMG"
+```
+
+Why every multi-GPU flag above is required on Intel Arc (`xe` / Level Zero / oneCCL):
+- **`-v /dev/dri/by-path:/dev/dri/by-path:ro`**: Docker `--device /dev/dri` omits the `/dev/dri/by-path` symlink directory. Without it, oneCCL crashes before model load with `ze_fd_manager.cpp:144 init_device_fds: opendir failed` / `onecclCommInitRank failed with code 11`.
+- **`--cap-add SYS_PTRACE`**: Permits oneCCL's cross-rank `pidfd` exchange under Docker seccomp. Without it, oneCCL logs `pidfd is not supported, fallbacks to drmfd exchange mode` and `TP=4` can hang during communicator init.
+- **`CCL_SYCL_*_SIMPLE_THRESHOLD=4294967296` + `CCL_SYCL_ALLTOALL_TMP_BUF=1`**: Keeps collectives on host-staged simple/tmp-buffer paths instead of peer-device `zeMemOpenIpcHandle`, which the `xe` driver rejects on non-P2P topologies. **Do NOT set `CCL_ZE_IPC_EXCHANGE`, `CCL_ATL_TRANSPORT`, `FI_PROVIDER`, or `CCL_ATL_SHM`** (those overrides can force oneCCL back onto the failing IPC path).
+- **4× B70 note:** If `TP=4` still stalls on a non-P2P board where every rank sees all four cards, apply per-worker spawn-time `ZE_AFFINITY_MASK` isolation (see Cookbook [`docs/DUAL-B70-TP2.md`](https://github.com/SergiioB/intel-arc-pro-b70-inference-cookbook/blob/master/docs/DUAL-B70-TP2.md)) and report your exact startup logs.
 
 ### 2. Clone & install the plugin (`--no-deps`)
 
@@ -28,6 +40,8 @@ git clone https://github.com/SergiioB/vllm-hf-int4-g16-xpu.git
 cd vllm-hf-int4-g16-xpu
 pip install --no-deps --no-build-isolation -e .
 ```
+
+*(If you bind-mount a host clone into the container at `/work` instead of cloning inside, run `git config --global --add safe.directory /work` before `pip install` to avoid git's `detected dubious ownership` error.)*
 
 ### 3. Rebuild native zebins ONLY if your GPU is `BMG-G21` (B50 / B60 / B580 / B570)
 
@@ -51,11 +65,7 @@ Record the final summary line (e.g., `970 passed, 1 skipped in ...s`) and any fa
 
 **1× B60 (24 GB) or 1× B70 (32 GB) — Gemma-4-26B-A4B-it MoE (`~15 GB` weights):**
 ```bash
-HF_INT4_G16_BACKEND=native HF_INT4_G16_MODE=auto vllm serve \
-  SergiioB/gemma-4-26B-A4B-it-HF-INT4-G16-GPTQ \
-  --max-model-len 32768 --max-num-seqs 4 --gpu-memory-utilization 0.90 \
-  --kv-cache-dtype auto --trust-remote-code \
-  --enable-auto-tool-choice --tool-call-parser gemma4
+HF_INT4_G16_BACKEND=native HF_INT4_G16_MODE=auto vllm serve   SergiioB/gemma-4-26B-A4B-it-HF-INT4-G16-GPTQ   --max-model-len 32768 --max-num-seqs 4 --gpu-memory-utilization 0.90   --kv-cache-dtype auto --trust-remote-code   --enable-auto-tool-choice --tool-call-parser gemma4
 ```
 *(Always use `--kv-cache-dtype auto` on Gemma-4 — `fp8` KV is `2.4×` slower at 8K on vLLM XPU! On a 24 GB B60, lower `--max-model-len` to `16384` if needed.)*
 
@@ -63,22 +73,27 @@ HF_INT4_G16_BACKEND=native HF_INT4_G16_MODE=auto vllm serve \
 - `SergiioB/Qwen3.8-27B-HF-INT4-G16-GPTQ` (`--kv-cache-dtype fp8`)
 - `SergiioB/Nanbeige4.3-33B-HF-INT4-G16-GPTQ` (`--kv-cache-dtype fp8`)
 
-**Multi-card dense TP=2 / TP=4 / TP=8:**
-- Note that `HF_INT4_G16_BACKEND=native` currently fails vLLM TP=2 profiling at `M=2048` (native W4A16 coverage ends at `M=8`). Try `HF_INT4_G16_BACKEND=auto` (or `triton`) and report exact startup logs, decode/prefill tok/s, and any NCCL/XCCL errors!
+**Multi-card dense `TP=2 / 4 / 8` (`v0.4.1` note):**
+- Always launch the container with the **Multi-GPU Docker flags & oneCCL env vars** from Step 1 above (including `-v /dev/dri/by-path:/dev/dri/by-path:ro`, `--cap-add SYS_PTRACE`, `--shm-size 8g`, and `CCL_SYCL_*_SIMPLE_THRESHOLD=4294967296`).
+- On `v0.4.1`, `RowParallelLinear` forces `W4A16`, and native `W4A16` only covers `M <= 8`. Using `HF_INT4_G16_BACKEND=auto` falls back to Triton on prefill (`M > 8`), which can make large prefill chunks slow enough to hit vLLM's 60 s shared-memory broadcast timeout at `8K+` unless `--max-num-batched-tokens 1024` (or `512`) is passed. Native `M > 8` W4A16/Digit-DPAS + MoE `EP=2/4/8` are landing in `v0.5.0`.
 
 ---
 
 ## How to Submit Your Findings (PR or Issue)
 
+Repository slug (watch for spaces/line-wraps if copying from social posts):
+`SergiioB/vllm-hf-int4-g16-xpu`
+
 ### Option A — Pull Request (Preferred)
-1. Copy [`community-reports/TEMPLATE.md`](../community-reports/TEMPLATE.md) to:
+1. Fork and clone `https://github.com/SergiioB/vllm-hf-int4-g16-xpu.git`.
+2. Copy [`community-reports/TEMPLATE.md`](../community-reports/TEMPLATE.md) to:
    ```text
    community-reports/YYYY-MM-DD-<gpu-slug>-<your-github-handle>.md
    ```
    Example: `community-reports/2026-12-02-1xb60-alice.md` or `community-reports/2026-12-03-4xb70-bob.md`.
-2. Fill in the short structured fields (hardware, kernel/driver, plugin commit, commands, pytest result, serving/speed numbers, issues encountered).
-3. Strip any private hostnames, local IPs, or personal directory paths.
-4. Open a PR — we will review it, link it in [`community-reports/README.md`](../community-reports/README.md), and fold verified hardware findings into the next release!
+3. Fill in the short structured fields (hardware, kernel/driver, plugin commit, commands, pytest result, serving/speed numbers, issues encountered).
+4. Strip any private hostnames, local IPs, or personal directory paths.
+5. Open a PR against `SergiioB/vllm-hf-int4-g16-xpu` — we will review it, link it in [`community-reports/README.md`](../community-reports/README.md), and fold verified hardware findings into the next release!
 
 ### Option B — One-Click GitHub Issue (No Git Required)
 Open a [Community Hardware Report](https://github.com/SergiioB/vllm-hf-int4-g16-xpu/issues/new?template=community-hardware-report.md) and paste your output directly.

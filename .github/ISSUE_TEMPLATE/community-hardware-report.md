@@ -6,7 +6,7 @@ labels: hardware-report
 assignees: ''
 ---
 
-> Prefer opening a PR? Copy [`community-reports/TEMPLATE.md`](../blob/main/community-reports/TEMPLATE.md) and follow [`docs/COMMUNITY-TESTING.md`](../blob/main/docs/COMMUNITY-TESTING.md). Otherwise, paste your findings right here!
+> Prefer opening a PR? Copy [`community-reports/TEMPLATE.md`](https://github.com/SergiioB/vllm-hf-int4-g16-xpu/blob/main/community-reports/TEMPLATE.md) and follow [`docs/COMMUNITY-TESTING.md`](https://github.com/SergiioB/vllm-hf-int4-g16-xpu/blob/main/docs/COMMUNITY-TESTING.md). Otherwise, paste your findings right here!
 
 ### Hardware & Environment
 - **GPU model & count:** (e.g., `1× Arc Pro B60 24 GB`, `1× Arc Pro B50 16 GB`, `4× Arc Pro B70 32 GB`)
