@@ -14,7 +14,7 @@ Not measured: how much of that decode time is host overhead, and how much VRAM P
 ## Scope
 
 1. One C++ binary on `libze_loader`. No Python, PyTorch or vLLM at run time.
-2. Reads the published `HF-INT4-G16` safetensors unchanged (`q_pack`, `u_pack`, `d_row`, `bias_corr`, signs).
+2. Reads published **XeBit** checkpoints (`XeBit4` / `HF-INT4-G16` safetensors unchanged, plus upcoming `XeBit3` / `XeBit2.5` / `XeBit2` tiers; see [`docs/XEBIT-FORMAT.md`](XEBIT-FORMAT.md)).
 3. Loads the same zebins this plugin ships for `bmg_g31` and `bmg_g21`.
 4. Records a whole decode step in one command list: no host round trip per layer.
 5. Multi-GPU through Level Zero peer copies (with host-USM fallback) instead of oneCCL. Guardrails from community 4× B70 Level Zero findings ([#8](https://github.com/SergiioB/vllm-hf-int4-g16-xpu/issues/8)):

@@ -3,8 +3,8 @@
 All official measurements in this repository were run on **one host with 2× Intel Arc Pro B70 (`BMG-G31`)**. That leaves huge, high-impact hardware configurations untested:
 
 - **Arc Pro B60 (24 GB, `BMG-G21`)** — single card & multi-card (`Gemma-4-26B-A4B-it` ~15 GB weights and `Qwen3.8-27B` fit on 1× 24 GB!)
-- **Arc Pro B65 (32 GB, `BMG-G31`)** — uses the shipped `bmg_g31` binaries directly (no kernel rebuild needed); still seeking non-eager `v0.5.1+` serving numbers
-- **Arc Pro B50 (16 GB, `BMG-G21`)** & consumer **Arc B580 / B570** — target compact checkpoints such as `Qwen3.5-9B` (`~8.5 GiB` disk / `7.2 GiB` text-only VRAM) or `Qwen3.5-4B` (tracked in [#19](https://github.com/SergiioB/vllm-hf-int4-g16-xpu/issues/19); `Gemma-4-E4B` is refused by the quantizer due to per-layer embeddings / KV-shared layers)
+- **Arc Pro B65 (32 GB, `BMG-G31`)** — **PASS** on `v0.5.1` (`1072/1072` pytest, Gemma-4 `79.4 / 69.7 / 59.1 tok/s` @ `0/8K/32K` with `turboquant_k8v4`, using shipped `bmg_g31` binaries directly)
+- **Arc Pro B50 (16 GB, `BMG-G21`)** & consumer **Arc B580 / B570** — target compact **`XeBit4`** checkpoints such as `Qwen3.5-9B-XeBit4` (`~8.5 GiB` disk / `7.2 GiB` text-only VRAM) or `Qwen3.5-4B-XeBit4` (see [`docs/XEBIT-FORMAT.md`](XEBIT-FORMAT.md) and [#19](https://github.com/SergiioB/vllm-hf-int4-g16-xpu/issues/19); `Gemma-4-E4B` is refused by the quantizer due to per-layer embeddings / KV-shared layers)
 - **4× / 8× Arc Pro B70 (`BMG-G31`)** — dense `TP=4/8`, MoE `EP=4/8`, high-concurrency batching, and large models
 - **Independent 1× B70 reproductions** — confirming stranger reproducibility on different hosts, kernels, and Linux distributions
 

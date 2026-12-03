@@ -44,6 +44,12 @@ import torch
 
 FORMAT_VERSION = "hf_int4_g16/1"
 FORMAT_VERSION_V2 = "hf_int4_g16/2"
+XEBIT_FAMILY = "XeBit"
+XEBIT_TIER_4 = "XeBit4"
+XEBIT_TIER_BY_FORMAT_VERSION = {
+    FORMAT_VERSION: XEBIT_TIER_4,
+    FORMAT_VERSION_V2: XEBIT_TIER_4,
+}
 ROTATION_V1 = "Had128NoPerm"
 ROTATION_V2 = "HadAutoNoPerm"
 # The only block schedule hf_int4_g16/2 defines.  A different schedule (for
@@ -71,6 +77,17 @@ EXPERT_TENSOR_SUFFIXES = {
 def is_json_int(value) -> bool:
     """A JSON integer.  ``16.0`` and ``true`` compare equal to ints but are not."""
     return isinstance(value, int) and not isinstance(value, bool)
+
+
+def xebit_tier_for_version(format_version: str) -> str:
+    """Return the public XeBit tier name (e.g. ``XeBit4``) for a wire ``format_version``."""
+    tier = XEBIT_TIER_BY_FORMAT_VERSION.get(format_version)
+    if tier is None:
+        raise ValueError(
+            f"unknown XeBit format_version {format_version!r}; "
+            f"supported: {sorted(XEBIT_TIER_BY_FORMAT_VERSION)}"
+        )
+    return tier
 
 
 def had_block_for_k(k: int) -> int:
