@@ -39,6 +39,7 @@ from .format import (
     check_payload,
     had_block_for_k,
     is_json_int,
+    pad_packed_output_columns,
     sign_sha256_for_k,
     signs_for_k,
 )
@@ -1058,6 +1059,18 @@ class HFInt4G16LinearMethod(LinearMethodBase):
         layer.register_buffer("hf_signs", signs.to(layer.q_pack.device), persistent=False)
         if layer.hf_has_bias_corr and layer.hf_biascorr_mode == "neg_zero":
             layer.bias_corr.data.fill_(-0.0)
+        # Pad narrow or non-16-aligned local output shards (e.g., Qwen3.8-27B
+        # gdn.in_proj_ba N=24 at TP=4, or Granite Mamba in_proj N=1064) with
+        # exact-zero dummy columns so native fused decode and DPAS stay active.
+        q_pad, u_pad, d_pad, bc_pad, n_unpadded = pad_packed_output_columns(
+            layer.q_pack.data, layer.u_pack.data, layer.d_row.data, layer.bias_corr.data,
+        )
+        if n_unpadded:
+            layer.q_pack.data = q_pad
+            layer.u_pack.data = u_pad
+            layer.d_row.data = d_pad
+            layer.bias_corr.data = bc_pad
+        layer.hf_output_n_unpadded = n_unpadded
         layer.hf_processed = True
         self.config.coverage.processed_linear.update(self.members)
 
@@ -1086,11 +1099,19 @@ class HFInt4G16LinearMethod(LinearMethodBase):
         # Row-parallel TP is fixed by the parallel config (part of vLLM's cache key);
         # everything else resolves the env inside the op, see ops.FROM_ENV.
         mode = "w4a16" if isinstance(layer, RowParallelLinear) and int(getattr(layer, "tp_size", 1)) > 1 else FROM_ENV
-        return hf_int4_g16_linear(
+        n_unpadded = int(getattr(layer, "hf_output_n_unpadded", 0))
+        bias_in = bias
+        if n_unpadded and bias_in is not None:
+            pad = int(layer.q_pack.shape[1]) - n_unpadded
+            bias_in = torch.nn.functional.pad(bias_in, (0, pad))
+        out = hf_int4_g16_linear(
             x, layer.q_pack, layer.u_pack, layer.d_row, layer.hf_signs,
-            bias=bias, bias_corr=bc, backend=FROM_ENV, mode=mode,
+            bias=bias_in, bias_corr=bc, backend=FROM_ENV, mode=mode,
             had_block=int(getattr(layer, "hf_had_block", 0)),
         )
+        if n_unpadded:
+            out = out[..., :n_unpadded].contiguous()
+        return out
 
 
 def register():
