@@ -63,7 +63,7 @@ import torch.nn.functional as F
 from safetensors import safe_open
 from safetensors.torch import save_file as save_safetensors
 
-from .calibration import KNOWN_LAYER_TYPES, embed_scale_of
+from .calibration import KNOWN_LAYER_TYPES, build_rotary_emb, embed_scale_of
 from . import gptq_corpus
 from .converter import (
     DEFAULT_SKIP,
@@ -888,7 +888,7 @@ def main(argv=None):
     create_causal_mask = qmod.create_causal_mask
     create_recurrent_attention_mask = getattr(qmod, "create_recurrent_attention_mask", None)
     create_sliding_mask = getattr(qmod, "create_sliding_window_causal_mask", None)
-    rotary_emb = type(shell.rotary_emb)(config=full_cfg, device=DEV)
+    rotary_emb = build_rotary_emb(type(shell.rotary_emb), full_cfg, DEV)
     rope_by_layer_type = "layer_type" in inspect.signature(rotary_emb.forward).parameters  # Gemma: local/global RoPE
     # Gemma-family embeddings are scaled by sqrt(H), rounded in the weight dtype.
     embed_scale = embed_scale_of(getattr(shell, "embed_tokens", None))
