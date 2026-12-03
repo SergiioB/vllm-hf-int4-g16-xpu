@@ -30,16 +30,22 @@ from vllm.model_executor.layers.quantization.base_config import QuantizationConf
 from .format import (
     FORMAT_VERSION,
     FORMAT_VERSION_V2,
+    FORMAT_VERSION_XEBIT3,
+    FORMAT_VERSION_XEBIT_MIXED,
     GROUP_SIZE,
     HAD_BLOCK_RULE_V2,
     HAD_SEED,
     HADAMARD_BLOCK,
+    LAYOUT_V1,
+    LAYOUT_XEBIT3_V1,
+    LAYOUT_XEBIT_MIXED_V1,
     ROTATION_V1,
     ROTATION_V2,
     check_payload,
     had_block_for_k,
     is_json_int,
     pad_packed_output_columns,
+    pad_packed_xebit3_output_columns,
     sign_sha256_for_k,
     signs_for_k,
     xebit_tier_for_version,
@@ -53,7 +59,15 @@ from .moe_admission import (
     is_expert_packed_name,
     parse_moe_manifest,
 )
-from .ops import FROM_ENV, decode_max_m, env_backend, env_biascorr_mode, env_linear_mode, hf_int4_g16_linear
+from .ops import (
+    FROM_ENV,
+    decode_max_m,
+    env_backend,
+    env_biascorr_mode,
+    env_linear_mode,
+    hf_int4_g16_linear,
+    xebit3_g16_linear,
+)
 
 logger = init_logger("vllm.hf_int4_g16_xpu")
 
@@ -86,9 +100,29 @@ def _norm_key(k: str) -> str:
     return parts[-1]
 
 
-_ROTATION_BY_VERSION = {FORMAT_VERSION: ROTATION_V1, FORMAT_VERSION_V2: ROTATION_V2}
+_ROTATION_BY_VERSION = {
+    FORMAT_VERSION: ROTATION_V1,
+    FORMAT_VERSION_V2: ROTATION_V2,
+    FORMAT_VERSION_XEBIT3: ROTATION_V2,
+    FORMAT_VERSION_XEBIT_MIXED: ROTATION_V2,
+}
+_LAYOUT_BY_VERSION = {
+    FORMAT_VERSION: LAYOUT_V1,
+    FORMAT_VERSION_V2: LAYOUT_V1,
+    FORMAT_VERSION_XEBIT3: LAYOUT_XEBIT3_V1,
+    FORMAT_VERSION_XEBIT_MIXED: LAYOUT_XEBIT_MIXED_V1,
+}
+_HAD_AUTO_VERSIONS = frozenset({FORMAT_VERSION_V2, FORMAT_VERSION_XEBIT3, FORMAT_VERSION_XEBIT_MIXED})
 PACKED_SUFFIXES = (".q_pack", ".u_pack", ".d_row", ".bias_corr")
 CORE_PACKED_SUFFIXES = (".q_pack", ".u_pack", ".d_row")
+
+
+def _q_pack_rows_for_k(k: int, bits: int) -> int:
+    if bits == 4:
+        return k // 8
+    if bits == 3:
+        return 3 * (k // 32)
+    raise ValueError(f"hf_int4_g16: unsupported bit-width {bits}")
 
 
 def _is_expert_key(key: str) -> bool:
@@ -171,7 +205,7 @@ class HFInt4G16Config(QuantizationConfig):
         hadamard_block: int = HADAMARD_BLOCK,
         had_seed: int = HAD_SEED,
         rotation: str | None = None,
-        layout: str = "xe2_dpas_native_v1",
+        layout: str | None = None,
         format_version: str = FORMAT_VERSION,
         quantized_modules: dict[str, dict[str, Any]] | None = None,
         moe_modules: dict[str, Any] | None = None,
@@ -181,7 +215,7 @@ class HFInt4G16Config(QuantizationConfig):
         self.hadamard_block = _require_json_int("hadamard_block", hadamard_block)
         self.had_seed = _require_json_int("had_seed", had_seed)
         self.rotation = rotation or _ROTATION_BY_VERSION.get(format_version, ROTATION_V1)
-        self.layout = layout
+        self.layout = layout or _LAYOUT_BY_VERSION.get(format_version, LAYOUT_V1)
         self.format_version = format_version
         self.quantized_modules = quantized_modules or {}
         # Raw manifest until maybe_update_config() admits it, then MoEModule objects.
@@ -222,22 +256,34 @@ class HFInt4G16Config(QuantizationConfig):
 
     @classmethod
     def from_config(cls, config: dict[str, Any]) -> "HFInt4G16Config":
-        q = config.get("hf_int4_g16") or config.get("xebit") or config.get("xebit4") or config
+        q = (
+            config.get("hf_int4_g16")
+            or config.get("xebit")
+            or config.get("xebit4")
+            or config.get("xebit3")
+            or config
+        )
+        fmt_ver = q.get("format_version", cls._default_format_version())
         return cls(
             group_size=q.get("group_size", GROUP_SIZE),
             hadamard_block=q.get("hadamard_block", HADAMARD_BLOCK),
             had_seed=q.get("had_seed", HAD_SEED),
             rotation=q.get("rotation"),
-            layout=q.get("layout", "xe2_dpas_native_v1"),
-            format_version=q.get("format_version", FORMAT_VERSION),
+            layout=q.get("layout"),
+            format_version=fmt_ver,
             quantized_modules=q.get("quantized_modules") or q.get("modules") or {},
             moe_modules=q.get("moe_modules") or {},
         )
 
+    @classmethod
+    def _default_format_version(cls) -> str:
+        return FORMAT_VERSION
+
     def validate_format(self):
         if self.group_size != GROUP_SIZE:
             raise ValueError(f"hf_int4_g16: unsupported group_size {self.group_size}")
-        if self.layout != "xe2_dpas_native_v1" or self.format_version not in _ROTATION_BY_VERSION:
+        expected_layout = _LAYOUT_BY_VERSION.get(self.format_version)
+        if expected_layout is None or self.layout != expected_layout:
             raise ValueError(f"hf_int4_g16: unsupported layout/version {self.layout}/{self.format_version}")
         if (self.hadamard_block != HADAMARD_BLOCK
                 or self.rotation != _ROTATION_BY_VERSION[self.format_version]):
@@ -324,7 +370,13 @@ class HFInt4G16Config(QuantizationConfig):
         qc_path = self._model_file(model_name, "quantization_config.json", revision)
 
         qc = self._read_json_file(qc_path, "quantization_config.json")
-        q = qc.get("hf_int4_g16", qc)
+        q = (
+            qc.get("hf_int4_g16")
+            or qc.get("xebit")
+            or qc.get("xebit4")
+            or qc.get("xebit3")
+            or qc
+        )
         if not isinstance(q, dict):
             raise ValueError("hf_int4_g16: quantization config payload is not an object")
         stored: dict[str, dict[str, Any]] = {}
@@ -351,15 +403,15 @@ class HFInt4G16Config(QuantizationConfig):
         for field in _INT_FIELDS:
             if field in q:
                 _require_json_int(f"quantization_config {field}", q[field])
-        if self.format_version == FORMAT_VERSION_V2:
+        if self.format_version in _HAD_AUTO_VERSIONS:
             if q.get("had_block_rule") != HAD_BLOCK_RULE_V2:
                 raise ValueError(
-                    f"hf_int4_g16: {FORMAT_VERSION_V2} requires had_block_rule {HAD_BLOCK_RULE_V2!r}, "
+                    f"hf_int4_g16: {self.format_version} requires had_block_rule {HAD_BLOCK_RULE_V2!r}, "
                     f"got {q.get('had_block_rule')!r}"
                 )
             if "hadamard_block" in q:
                 raise ValueError(
-                    f"hf_int4_g16: {FORMAT_VERSION_V2} does not define a top-level hadamard_block "
+                    f"hf_int4_g16: {self.format_version} does not define a top-level hadamard_block "
                     "(had_block_rule is the schedule)"
                 )
         for field, got, want in [
@@ -502,6 +554,10 @@ class HFInt4G16Config(QuantizationConfig):
             if block_error:
                 header_errors.append((base, block_error))
                 continue
+            mod_bits, bits_error = self._module_bits(meta)
+            if bits_error:
+                header_errors.append((base, bits_error))
+                continue
             suffixes = packed[base]["suffixes"]
             entries = {}
             for suffix in CORE_PACKED_SUFFIXES + ((".bias_corr",) if ".bias_corr" in suffixes else ()):  # header-only admission
@@ -523,10 +579,11 @@ class HFInt4G16Config(QuantizationConfig):
             if len(qs) != 2 or len(us) != 2 or len(ds) != 1:
                 header_errors.append((base, f"bad packed ranks q={qs} u={us} d={ds}"))
                 continue
-            actual_k = qs[0] * 8
+            actual_k = us[0] * 64
             actual_n = qs[1]
-            if us[0] * 64 != actual_k or us[1] != actual_n or ds[0] != actual_n:
-                header_errors.append((base, f"packed q/u/d shape disagreement q={qs} u={us} d={ds}"))
+            expected_q_rows = _q_pack_rows_for_k(actual_k, mod_bits)
+            if qs[0] != expected_q_rows or us[1] != actual_n or ds[0] != actual_n:
+                header_errors.append((base, f"packed q/u/d shape disagreement for {mod_bits}-bit q={qs} u={us} d={ds}"))
                 continue
             if actual_k != declared_k or actual_n != declared_n:
                 header_errors.append((base, f"manifest shape {[declared_n, declared_k]} != header {[actual_n, actual_k]}"))
@@ -543,6 +600,7 @@ class HFInt4G16Config(QuantizationConfig):
                     continue
             meta["shape"] = [actual_n, actual_k]
             meta["bias_corr"] = index_has_bias
+            meta["bits"] = mod_bits
             found[base] = meta
             actual_ks.add(actual_k)
         if header_errors:
@@ -553,8 +611,8 @@ class HFInt4G16Config(QuantizationConfig):
             raise ValueError(f"hf_int4_g16: manifest modules missing q_pack tensors: {missing[:8]}")
         actual_ks |= admit_expert_tensors(moe_modules, wmap, shard_headers, _norm_key)
         full_precision_banks = FullPrecisionBanks(wmap, shard_headers, _norm_key)
-        if self.format_version == FORMAT_VERSION_V2 and sign_digests is None:
-            raise ValueError(f"hf_int4_g16: {FORMAT_VERSION_V2} requires sign_sha256_by_k")
+        if self.format_version in _HAD_AUTO_VERSIONS and sign_digests is None:
+            raise ValueError(f"hf_int4_g16: {self.format_version} requires sign_sha256_by_k")
 
         if sign_digests is not None:
             covered = {int(k) for k in sign_digests}
@@ -573,6 +631,25 @@ class HFInt4G16Config(QuantizationConfig):
         logger.info("hf_int4_g16: %d quantized linear modules (%d with bias_corr); biascorr_mode=%s mode=%s backend=%s",
                     len(found), sum(1 for v in found.values() if v.get("bias_corr")),
                     biascorr_mode(), linear_mode(), env_backend())
+
+    def _module_bits(self, meta: dict[str, Any]) -> tuple[int, str | None]:
+        """Resolve and validate the per-module bit width (3 or 4) fail-closed."""
+        raw = meta.get("bits")
+        if raw is not None and not is_json_int(raw):
+            return 0, f"bits must be a JSON integer, got {raw!r}"
+        if self.format_version in (FORMAT_VERSION, FORMAT_VERSION_V2):
+            if raw is not None and raw != 4:
+                return 0, f"bits={raw} is invalid for {self.format_version} (expected 4)"
+            return 4, None
+        if self.format_version == FORMAT_VERSION_XEBIT3:
+            if raw is not None and raw != 3:
+                return 0, f"bits={raw} is invalid for {self.format_version} (expected 3)"
+            return 3, None
+        if self.format_version == FORMAT_VERSION_XEBIT_MIXED:
+            if raw not in (3, 4):
+                return 0, f"{self.format_version} requires explicit per-module bits in (3, 4), got {raw!r}"
+            return int(raw), None
+        return 0, f"unsupported format_version {self.format_version}"
 
     def _module_block_error(self, meta: dict[str, Any], k: int) -> str | None:
         """Why a dense manifest entry's Hadamard block disagrees with its width, if it does."""
@@ -717,6 +794,12 @@ class HFInt4G16LinearMethod(LinearMethodBase):
         if len(set(flags)) != 1:
             raise ValueError(f"hf_int4_g16: mixed bias_corr presence in fused members {members}")
         self.has_bias_corr = flags[0]
+        bits_list = [int(m.get("bits", 3 if config.format_version == FORMAT_VERSION_XEBIT3 else 4)) for m in metas]
+        if len(set(bits_list)) != 1:
+            raise ValueError(f"hf_int4_g16: mixed bit-widths {bits_list} in fused members {members}")
+        if bits_list[0] not in (3, 4):
+            raise ValueError(f"hf_int4_g16: unsupported bit-width {bits_list[0]} in members {members}")
+        self.bits = bits_list[0]
 
     def create_weights(self, layer, input_size_per_partition, output_partition_sizes, input_size,
                        output_size, params_dtype, **extra_weight_attrs):
@@ -761,6 +844,7 @@ class HFInt4G16LinearMethod(LinearMethodBase):
         layer.hf_loaded_shards = set()
         layer.hf_processed = False
         layer.hf_has_bias_corr = self.has_bias_corr
+        layer.hf_bits = self.bits
         layer.hf_backend = env_backend()  # validated at load; apply() re-reads it at run time
         layer.hf_biascorr_mode = biascorr_mode()
         layer.hf_linear_mode = linear_mode()
@@ -855,7 +939,7 @@ class HFInt4G16LinearMethod(LinearMethodBase):
             p.weight_loader = loader
             layer.register_parameter(name, p)
 
-        reg("q_pack", torch.empty((k // 8, n), dtype=torch.int32), self._make_loader(layer, "q_pack"))
+        reg("q_pack", torch.empty((_q_pack_rows_for_k(k, self.bits), n), dtype=torch.int32), self._make_loader(layer, "q_pack"))
         reg("u_pack", torch.empty((k // 64, n), dtype=torch.int16), self._make_loader(layer, "u_pack"))
         reg("d_row", torch.empty((n,), dtype=torch.float32), self._make_loader(layer, "d_row"))
         # Always allocate zero bias_corr so unexpected checkpoint keys never meet
@@ -885,9 +969,13 @@ class HFInt4G16LinearMethod(LinearMethodBase):
             return w
         if kind not in ("q_pack", "u_pack"):
             return w
-        factor = 8 if kind == "q_pack" else 64
-        rows = layer.hf_input_size_per_partition // factor
-        start = int(layer.hf_k_offset) // factor
+        if kind == "q_pack":
+            bits = int(getattr(layer, "hf_bits", 4))
+            rows = _q_pack_rows_for_k(int(layer.hf_input_size_per_partition), bits)
+            start = _q_pack_rows_for_k(int(layer.hf_k_offset), bits)
+        else:
+            rows = int(layer.hf_input_size_per_partition) // 64
+            start = int(layer.hf_k_offset) // 64
         if w.shape[0] < start + rows:
             raise ValueError(f"hf_int4_g16: row-parallel {kind} input shard overflow {tuple(w.shape)}")
         return w.narrow(0, start, rows)
@@ -948,7 +1036,8 @@ class HFInt4G16LinearMethod(LinearMethodBase):
         if k != int(layer.hf_input_size):
             raise ValueError(f"hf_int4_g16: manifest/input K mismatch for member {run_idx}: {k} != {layer.hf_input_size}")
         if kind == "q_pack":
-            return (k // 8, n)
+            bits = int(getattr(layer, "hf_bits", 4))
+            return (_q_pack_rows_for_k(k, bits), n)
         if kind == "u_pack":
             return (k // 64, n)
         return (n,)
@@ -1040,8 +1129,9 @@ class HFInt4G16LinearMethod(LinearMethodBase):
 
         k_local = int(layer.hf_input_size_per_partition)
         n_local = int(sum(layer.hf_output_sizes))
+        bits = int(getattr(layer, "hf_bits", 4))
         expected_param_shapes = {
-            "q_pack": (k_local // 8, n_local),
+            "q_pack": (_q_pack_rows_for_k(k_local, bits), n_local),
             "u_pack": (k_local // 64, n_local),
             "d_row": (n_local,),
             "bias_corr": (n_local,),
@@ -1067,7 +1157,8 @@ class HFInt4G16LinearMethod(LinearMethodBase):
         # Pad narrow or non-16-aligned local output shards (e.g., Qwen3.8-27B
         # gdn.in_proj_ba N=24 at TP=4, or Granite Mamba in_proj N=1064) with
         # exact-zero dummy columns so native fused decode and DPAS stay active.
-        q_pad, u_pad, d_pad, bc_pad, n_unpadded = pad_packed_output_columns(
+        pad_fn = pad_packed_xebit3_output_columns if bits == 3 else pad_packed_output_columns
+        q_pad, u_pad, d_pad, bc_pad, n_unpadded = pad_fn(
             layer.q_pack.data, layer.u_pack.data, layer.d_row.data, layer.bias_corr.data,
         )
         if n_unpadded:
@@ -1109,7 +1200,8 @@ class HFInt4G16LinearMethod(LinearMethodBase):
         if n_unpadded and bias_in is not None:
             pad = int(layer.q_pack.shape[1]) - n_unpadded
             bias_in = torch.nn.functional.pad(bias_in, (0, pad))
-        out = hf_int4_g16_linear(
+        linear_fn = xebit3_g16_linear if int(getattr(layer, "hf_bits", 4)) == 3 else hf_int4_g16_linear
+        out = linear_fn(
             x, layer.q_pack, layer.u_pack, layer.d_row, layer.hf_signs,
             bias=bias_in, bias_corr=bc, backend=FROM_ENV, mode=mode,
             had_block=int(getattr(layer, "hf_had_block", 0)),
@@ -1121,7 +1213,7 @@ class HFInt4G16LinearMethod(LinearMethodBase):
 
 @register_quantization_config("xebit")
 class XeBitConfig(HFInt4G16Config):
-    """Public XeBit alias for HFInt4G16Config (supports XeBit4 checkpoints)."""
+    """Public XeBit alias for HFInt4G16Config (supports XeBit4, XeBit3, and XeBit<X.Y>m mixed checkpoints)."""
 
     def get_name(self):
         return "xebit"
@@ -1133,6 +1225,18 @@ class XeBit4Config(HFInt4G16Config):
 
     def get_name(self):
         return "xebit4"
+
+
+@register_quantization_config("xebit3")
+class XeBit3Config(HFInt4G16Config):
+    """Public XeBit3 tier alias for HFInt4G16Config (defaults to xebit3_g16/1)."""
+
+    def get_name(self):
+        return "xebit3"
+
+    @classmethod
+    def _default_format_version(cls) -> str:
+        return FORMAT_VERSION_XEBIT3
 
 
 def register():

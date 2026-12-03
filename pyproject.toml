@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "hf-int4-g16-xpu"
-version = "0.6.0"
-description = "XeBit (XeBit4 / HF-INT4-G16) out-of-tree vLLM quantization plugin for Intel Arc Xe2 GPUs (dense and MoE)"
+version = "0.7.0"
+description = "XeBit (XeBit4 / XeBit3 / XeBit<X.Y>m) out-of-tree vLLM quantization plugin for Intel Arc Xe2 GPUs (dense and MoE)"
 requires-python = ">=3.10"
 dependencies = []
 

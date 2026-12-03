@@ -33,6 +33,32 @@ def _decode_w_tile(Q_ptr, U_ptr, rows, cols, N, mask_k, mask_n):
 
 
 @triton.jit
+def _decode_w3_tile(Q_ptr, U_ptr, rows, cols, N, mask_k, mask_n):
+    # Canonical XeBit3 G16 2b+1b split layout documented in format.py:
+    # 3 int32 words per 32 weights (lo2[0..15], lo2[16..31], hi1[0..31]).
+    blk = rows // 32
+    rin = rows % 32
+    lo_row = blk * 3 + (rin // 16)
+    hi_row = blk * 3 + 2
+    lo_raw = tl.load(Q_ptr + lo_row[:, None] * N + cols[None, :],
+                     mask=mask_k[:, None] & mask_n[None, :], other=0)
+    hi_raw = tl.load(Q_ptr + hi_row[:, None] * N + cols[None, :],
+                     mask=mask_k[:, None] & mask_n[None, :], other=0)
+    lo32 = lo_raw.to(tl.uint32, bitcast=True)
+    hi32 = hi_raw.to(tl.uint32, bitcast=True)
+    lo_bits = ((lo32 >> ((rin % 16) * 2)[:, None]) & 0x3).to(tl.int16)
+    hi_bit = ((hi32 >> rin[:, None]) & 0x1).to(tl.int16)
+    q = (lo_bits | (hi_bit << 2)) - 4
+
+    uoff = (rows // 64)[:, None] * N + cols[None, :]
+    uraw = tl.load(U_ptr + uoff, mask=mask_k[:, None] & mask_n[None, :], other=0)
+    u16 = uraw.to(tl.uint16, bitcast=True).to(tl.uint32)
+    ushift = (((rows // 16) % 4) * 4)[:, None]
+    u = ((u16 >> ushift) & 0xF).to(tl.int16) + 1
+    return q * u
+
+
+@triton.jit
 def hf_int4_g16_w4a16_kernel(
     X_ptr, Signs_ptr, H_ptr, Q_ptr, U_ptr, D_ptr, Bias_ptr, BiasCorr_ptr, Out_ptr,
     M, N, K,
@@ -40,8 +66,9 @@ def hf_int4_g16_w4a16_kernel(
     stride_om, stride_on,
     BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
     HAS_BIAS: tl.constexpr, HAS_BIAS_CORR: tl.constexpr,
+    BITS: tl.constexpr = 4,
 ):
-    """Fused block-Hadamard activation rotation + W4A16 GEMM.
+    """Fused block-Hadamard activation rotation + W4A16/W3A16 GEMM.
 
     BK is the Hadamard block size (128 or 64).  FP32 accumulation is used
     throughout the epilogue.
@@ -65,7 +92,10 @@ def hf_int4_g16_w4a16_kernel(
         s = tl.load(Signs_ptr + rows).to(tl.float32)
         xr = tl.dot(x * s[None, :], h, out_dtype=tl.float32)
         mask_k = rows < K
-        wi = _decode_w_tile(Q_ptr, U_ptr, rows, offs_n, N, mask_k, mask_n).to(tl.float32)
+        if BITS == 4:
+            wi = _decode_w_tile(Q_ptr, U_ptr, rows, offs_n, N, mask_k, mask_n).to(tl.float32)
+        else:
+            wi = _decode_w3_tile(Q_ptr, U_ptr, rows, offs_n, N, mask_k, mask_n).to(tl.float32)
         acc += tl.dot(xr, wi, out_dtype=tl.float32)
 
     d = tl.load(D_ptr + offs_n, mask=mask_n, other=0.0).to(tl.float32)
@@ -208,8 +238,9 @@ def hf_int4_g16_w4a8_kernel(
     BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
     HAS_BIAS: tl.constexpr, HAS_BIAS_CORR: tl.constexpr,
     WRITE_I32: tl.constexpr,
+    BITS: tl.constexpr = 4,
 ):
-    """W4A8 GEMM: exact int8 x int8 -> int32 accumulation, fp32 epilogue."""
+    """W4A8 / W3A8 GEMM: exact int8 x int8 -> int32 accumulation, fp32 epilogue."""
     pid_m = tl.program_id(0)
     pid_n = tl.program_id(1)
     offs_m = pid_m * BM + tl.arange(0, BM)
@@ -223,7 +254,10 @@ def hf_int4_g16_w4a8_kernel(
         mask_k = rows < K
         x = tl.load(XI8_ptr + offs_m[:, None] * stride_xm + rows[None, :] * stride_xk,
                     mask=mask_m[:, None] & mask_k[None, :], other=0)
-        w = _decode_w_tile(Q_ptr, U_ptr, rows, offs_n, N, mask_k, mask_n).to(tl.int8)
+        if BITS == 4:
+            w = _decode_w_tile(Q_ptr, U_ptr, rows, offs_n, N, mask_k, mask_n).to(tl.int8)
+        else:
+            w = _decode_w3_tile(Q_ptr, U_ptr, rows, offs_n, N, mask_k, mask_n).to(tl.int8)
         acc = tl.dot(x, w, acc)
 
     if WRITE_I32:
@@ -373,6 +407,68 @@ def w4a8_linear(
 ) -> torch.Tensor:
     xi8, sx = fwht_actq(x, signs, had_block=had_block)
     return w4a8_linear_from_quantized(
+        xi8, sx, q_pack, u_pack, d_row, bias, bias_corr, out_dtype or x.dtype
+    )
+
+
+def w3a16_linear(
+    x: torch.Tensor, q_pack: torch.Tensor, u_pack: torch.Tensor, d_row: torch.Tensor,
+    signs: torch.Tensor, bias: torch.Tensor | None = None, bias_corr: torch.Tensor | None = None,
+    out_dtype: torch.dtype | None = None, had_block: int = 0,
+) -> torch.Tensor:
+    if x.ndim != 2:
+        raise ValueError("w3a16_linear expects a rank-2 activation")
+    m, k = _validate_activation_signs(x, signs)
+    n = d_row.numel()
+    out_dtype = out_dtype or x.dtype
+    out = torch.empty((m, n), device=x.device, dtype=out_dtype)
+    db = _dummy_f32(x.device)
+    bias_arg = bias if bias is not None else db
+    bc_arg = bias_corr if bias_corr is not None else db
+    grid = (triton.cdiv(m, 16), triton.cdiv(n, 16))
+    block = _resolve_had_block(k, had_block)
+    hf_int4_g16_w4a16_kernel[grid](
+        x, signs, _h32(x.device, block), q_pack, u_pack, d_row, bias_arg, bc_arg, out,
+        m, n, k, x.stride(0), x.stride(1), out.stride(0), out.stride(1),
+        BM=16, BN=16, BK=block, HAS_BIAS=bias is not None, HAS_BIAS_CORR=bias_corr is not None,
+        BITS=3,
+    )
+    return out
+
+
+def w3a8_linear_from_quantized(
+    xi8: torch.Tensor, sx: torch.Tensor, q_pack: torch.Tensor, u_pack: torch.Tensor,
+    d_row: torch.Tensor, bias: torch.Tensor | None = None, bias_corr: torch.Tensor | None = None,
+    out_dtype: torch.dtype = torch.bfloat16, write_i32: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    if xi8.ndim != 2 or xi8.dtype != torch.int8:
+        raise ValueError("xi8 must be rank-2 int8")
+    m, k = xi8.shape
+    had_block_for_k(k)
+    n = d_row.numel()
+    out = torch.empty((m, n), device=xi8.device, dtype=out_dtype)
+    out_i32 = torch.empty((m, n), device=xi8.device, dtype=torch.int32) if write_i32 else out.new_empty((1, 1), dtype=torch.int32)
+    db = _dummy_f32(xi8.device)
+    bias_arg = bias if bias is not None else db
+    bc_arg = bias_corr if bias_corr is not None else db
+    grid = (triton.cdiv(m, 32), triton.cdiv(n, 32))
+    hf_int4_g16_w4a8_kernel[grid](
+        xi8, q_pack, u_pack, sx, d_row, bias_arg, bc_arg, out_i32, out,
+        m, n, k, xi8.stride(0), xi8.stride(1), out.stride(0), out.stride(1),
+        BM=32, BN=32, BK=64, HAS_BIAS=bias is not None,
+        HAS_BIAS_CORR=bias_corr is not None, WRITE_I32=write_i32,
+        BITS=3,
+    )
+    return (out, out_i32) if write_i32 else out
+
+
+def w3a8_linear(
+    x: torch.Tensor, q_pack: torch.Tensor, u_pack: torch.Tensor, d_row: torch.Tensor,
+    signs: torch.Tensor, bias: torch.Tensor | None = None, bias_corr: torch.Tensor | None = None,
+    out_dtype: torch.dtype | None = None, had_block: int = 0,
+) -> torch.Tensor:
+    xi8, sx = fwht_actq(x, signs, had_block=had_block)
+    return w3a8_linear_from_quantized(
         xi8, sx, q_pack, u_pack, d_row, bias, bias_corr, out_dtype or x.dtype
     )
 

@@ -28,7 +28,14 @@ from pathlib import Path
 import torch
 from safetensors import safe_open
 
-from .format import pack_native_words, unpack_hf_int4_reference, unpack_native_words
+from .format import (
+    pack_native_words,
+    pack_xebit3_words,
+    unpack_hf_int4_reference,
+    unpack_native_words,
+    unpack_xebit3_reference,
+    unpack_xebit3_words,
+)
 
 MANIFEST_NAME = "tensor_sha256_manifest.json"
 SCHEMA = "hf_int4_g16_tensor_sha256/1"
@@ -117,23 +124,43 @@ def packed_sha256(q_pack: torch.Tensor, u_pack: torch.Tensor, d_row: torch.Tenso
 def verify_pack_unpack(q_pack: torch.Tensor, u_pack: torch.Tensor, chunk_cols: int = 1024) -> None:
     """Raise ``ValueError`` unless the packed bits survive unpack and repack, and two decoders agree.
 
-    1. ``pack_native_words(unpack_native_words(q, u))`` must equal ``(q, u)`` bit for bit.
-    2. ``unpack_hf_int4_reference`` (an independent decoder) must equal ``(q_plus8 - 8) * (u_minus1 + 1)``.
+    Supports both XeBit4 (``q_pack.shape[0] == u_pack.shape[0] * 8``) and XeBit3
+    (``q_pack.shape[0] == u_pack.shape[0] * 6``); any other ratio fails closed.
     Columns are processed in chunks so a 22k-wide layer needs little host memory.
     """
-    k8, n = q_pack.shape
-    k = k8 * 8
+    q_rows, n = q_pack.shape
+    u_rows, un = u_pack.shape
+    if un != n or u_rows <= 0:
+        raise ValueError(f"packed shape mismatch q={tuple(q_pack.shape)} u={tuple(u_pack.shape)}")
+    k = u_rows * 64
+    if q_rows == u_rows * 8:
+        bits = 4
+    elif q_rows == u_rows * 6:
+        bits = 3
+    else:
+        raise ValueError(
+            f"unsupported packed row ratio q={tuple(q_pack.shape)} u={tuple(u_pack.shape)} "
+            "(expected q_rows == 8*u_rows for XeBit4 or 6*u_rows for XeBit3)"
+        )
     for n0 in range(0, n, chunk_cols):
         n1 = min(n0 + chunk_cols, n)
         q_chunk = q_pack[:, n0:n1].contiguous()
         u_chunk = u_pack[:, n0:n1].contiguous()
-        q_plus8, u_minus1 = unpack_native_words(q_chunk, u_chunk)
-        q2, u2 = pack_native_words(q_plus8, u_minus1)
+        if bits == 4:
+            q_off, u_minus1 = unpack_native_words(q_chunk, u_chunk)
+            q2, u2 = pack_native_words(q_off, u_minus1)
+            ref = unpack_hf_int4_reference(q_chunk, u_chunk)
+            zero_pt = 8
+        else:
+            q_off, u_minus1 = unpack_xebit3_words(q_chunk, u_chunk)
+            q2, u2 = pack_xebit3_words(q_off, u_minus1)
+            ref = unpack_xebit3_reference(q_chunk, u_chunk)
+            zero_pt = 4
         if not (torch.equal(q2, q_chunk) and torch.equal(u2, u_chunk)):
             raise ValueError(f"pack(unpack(.)) changed the bits in columns {n0}:{n1}")
         scale = (u_minus1.to(torch.int16) + 1).repeat_interleave(16, dim=1)
-        want = ((q_plus8.to(torch.int16) - 8) * scale).to(torch.int8)
-        if scale.shape[1] != k or not torch.equal(unpack_hf_int4_reference(q_chunk, u_chunk), want):
+        want = ((q_off.to(torch.int16) - zero_pt) * scale).to(torch.int8)
+        if scale.shape[1] != k or not torch.equal(ref, want):
             raise ValueError(f"the two unpack implementations disagree in columns {n0}:{n1}")
 
 

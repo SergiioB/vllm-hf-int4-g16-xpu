@@ -44,11 +44,20 @@ import torch
 
 FORMAT_VERSION = "hf_int4_g16/1"
 FORMAT_VERSION_V2 = "hf_int4_g16/2"
+FORMAT_VERSION_XEBIT3 = "xebit3_g16/1"
+FORMAT_VERSION_XEBIT_MIXED = "xebit_mixed/1"
+LAYOUT_V1 = "xe2_dpas_native_v1"
+LAYOUT_XEBIT3_V1 = "xebit3_g16_v1"
+LAYOUT_XEBIT_MIXED_V1 = "xebit_mixed_v1"
 XEBIT_FAMILY = "XeBit"
 XEBIT_TIER_4 = "XeBit4"
+XEBIT_TIER_3 = "XeBit3"
+XEBIT_TIER_MIXED = "XeBitMixed"
 XEBIT_TIER_BY_FORMAT_VERSION = {
     FORMAT_VERSION: XEBIT_TIER_4,
     FORMAT_VERSION_V2: XEBIT_TIER_4,
+    FORMAT_VERSION_XEBIT3: XEBIT_TIER_3,
+    FORMAT_VERSION_XEBIT_MIXED: XEBIT_TIER_MIXED,
 }
 ROTATION_V1 = "Had128NoPerm"
 ROTATION_V2 = "HadAutoNoPerm"
@@ -59,6 +68,10 @@ GROUP_SIZE = 16
 HADAMARD_BLOCK = 128
 HADAMARD_BLOCK_SMALL = 64
 HAD_SEED = 101
+XEBIT3_RATIOS = (0.65, 0.72, 0.78, 0.84, 0.90, 0.96, 1.02)
+# Exact-zero 3-bit words for q = 0 -> q_plus4 = 4 = 0b100 (lo2 = 0, hi1 = 1).
+Q_PACK3_ZERO_LO2 = 0
+Q_PACK3_ZERO_HI1 = -1  # 0xFFFFFFFF as signed int32
 
 # MoE expert tensors: logical packed role -> on-disk suffix.  vLLM derives the
 # RoutedExperts parameter name from the suffix ("w13_" / "w2_" + suffix), and its
@@ -335,6 +348,210 @@ def pad_packed_output_columns(
         return q_pack, u_pack, d_row, bias_corr, 0
     pad = n_pad - n
     q_pad = torch.nn.functional.pad(q_pack, (0, pad), value=Q_PACK_ZERO_WORD).contiguous()
+    u_pad = torch.nn.functional.pad(u_pack, (0, pad), value=0).contiguous()
+    d_pad = torch.nn.functional.pad(d_row, (0, pad), value=1.0).contiguous()
+    bc_pad = torch.nn.functional.pad(bias_corr, (0, pad), value=0.0).contiguous() if bias_corr is not None else None
+    return q_pad, u_pad, d_pad, bc_pad, n
+
+
+def xebit_mixed_tier_label(avg_bpw: float) -> str:
+    """Format a mixed-precision XeBit tier label, e.g. ``3.54 -> 'XeBit3.5m'``."""
+    v = float(avg_bpw)
+    if not math.isfinite(v) or v <= 0.0:
+        raise ValueError(f"avg_bpw must be a positive finite number, got {avg_bpw!r}")
+    return f"XeBit{v:.1f}m"
+
+
+def _q_u_from_logical_xebit3(
+    w_rot: torch.Tensor,
+    ratios=XEBIT3_RATIOS,
+    chunk_n: int | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Progressive G16 3-bit asymmetric quantizer (q in [-4, 3], u in [1..16])."""
+    n, k = w_rot.shape
+    had_block_for_k(k)
+    ng = k // GROUP_SIZE
+    wg = w_rot.reshape(n, ng, GROUP_SIZE)
+    row_amax = wg.abs().amax(dim=(1, 2)).clamp(min=1e-12)
+    u_grid = torch.arange(1, 17, device=w_rot.device, dtype=torch.float32)
+    best_row_err = torch.full((n,), 1e30, device=w_rot.device)
+    best_d = torch.zeros(n, device=w_rot.device, dtype=torch.float32)
+    best_q = torch.zeros((n, k), device=w_rot.device, dtype=torch.uint8)
+    best_u = torch.zeros((n, ng), device=w_rot.device, dtype=torch.uint8)
+    if chunk_n is None:
+        chunk_n = 512 if k > 8192 else 1024
+    for r in ratios:
+        dc = (row_amax * float(r)) / 48.0
+        re = torch.zeros(n, device=w_rot.device, dtype=torch.float32)
+        qc = torch.empty((n, k), device=w_rot.device, dtype=torch.uint8)
+        uc = torch.empty((n, ng), device=w_rot.device, dtype=torch.uint8)
+        for s0 in range(0, n, chunk_n):
+            s1 = min(s0 + chunk_n, n)
+            wc = wg[s0:s1]
+            sc = dc[s0:s1, None, None, None] * u_grid[None, None, None, :]
+            qa = torch.round(wc.unsqueeze(-1) / sc).clamp(-4.0, 3.0)
+            err = (wc.unsqueeze(-1) - qa * sc).pow(2).sum(dim=2)
+            bi = err.argmin(dim=-1)
+            re[s0:s1] = err.gather(-1, bi.unsqueeze(-1)).squeeze(-1).sum(dim=-1)
+            uc[s0:s1] = bi.to(torch.uint8)
+            qw = qa.gather(-1, bi.unsqueeze(-1).unsqueeze(-1).expand(-1, -1, GROUP_SIZE, 1)).squeeze(-1)
+            qc[s0:s1] = (qw + 4.0).to(torch.uint8).reshape(s1 - s0, k)
+        m = re < best_row_err
+        best_row_err = torch.where(m, re, best_row_err)
+        best_d = torch.where(m, dc, best_d)
+        best_q[m] = qc[m]
+        best_u[m] = uc[m]
+    return best_q, best_u, best_d
+
+
+def pack_xebit3_words(q_plus4: torch.Tensor, u_minus1: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Pack logical XeBit3 G16 arrays into zero-waste int32/int16 bit containers.
+
+    ``q_plus4`` is uint8 ``[N, K]`` with values ``q + 4 in [0..7]`` (``q in [-4, 3]``).
+    ``u_minus1`` is uint8 ``[N, K // 16]`` with values ``u - 1 in [0..15]``.
+
+    On-disk layout (``xebit3_g16_v1``, exact 3.000 + 0.250 bpw):
+    * ``q_pack``: int32 ``[3 * (K // 32), N]``. For each 32-weight block ``b``:
+      - row ``3*b + 0``: 16x 2-bit low bits for positions ``32*b + 0..15`` (LSB first)
+      - row ``3*b + 1``: 16x 2-bit low bits for positions ``32*b + 16..31`` (LSB first)
+      - row ``3*b + 2``: 32x 1-bit high bit (bit 2) for positions ``32*b + 0..31`` (LSB first)
+    * ``u_pack``: int16 ``[K // 64, N]`` (identical bit layout to ``XeBit4``).
+    """
+    import numpy as np
+
+    if q_plus4.ndim != 2 or u_minus1.ndim != 2:
+        raise ValueError("q_plus4 and u_minus1 must be rank-2")
+    n, k = q_plus4.shape
+    had_block_for_k(k)
+    if tuple(u_minus1.shape) != (n, k // GROUP_SIZE):
+        raise ValueError(f"u_minus1 shape {tuple(u_minus1.shape)} != ({n}, {k // GROUP_SIZE})")
+    qcpu = q_plus4.detach().cpu().numpy()
+    if qcpu.size and (int(qcpu.min()) < 0 or int(qcpu.max()) > 7):
+        raise ValueError("q_plus4 values must be in [0..7]")
+    ucpu = u_minus1.detach().cpu().numpy()
+    if ucpu.size and (int(ucpu.min()) < 0 or int(ucpu.max()) > 15):
+        raise ValueError("u_minus1 values must be in [0..15]")
+
+    nb = k // 32
+    qb = qcpu.astype(np.uint32, copy=False).reshape(n, nb, 32)
+    lo2 = qb & np.uint32(0x3)
+    hi1 = (qb >> np.uint32(2)) & np.uint32(0x1)
+    shifts_2 = (2 * np.arange(16, dtype=np.uint32))[None, None, :]
+    shifts_1 = np.arange(32, dtype=np.uint32)[None, None, :]
+
+    w_lo0 = np.bitwise_or.reduce(lo2[:, :, :16] << shifts_2, axis=2)
+    w_lo1 = np.bitwise_or.reduce(lo2[:, :, 16:] << shifts_2, axis=2)
+    w_hi = np.bitwise_or.reduce(hi1 << shifts_1, axis=2)
+    q_words = np.stack([w_lo0, w_lo1, w_hi], axis=2).reshape(n, 3 * nb)
+    q_out = q_words.T.copy().view(np.int32)
+
+    u64 = ucpu.astype(np.uint32, copy=False).reshape(n, k // 64, 4)
+    uwords = np.zeros((n, k // 64), dtype=np.uint32)
+    for j in range(4):
+        uwords |= u64[:, :, j] << np.uint32(4 * j)
+    u_out = uwords.astype(np.uint16).T.copy().view(np.int16)
+    return torch.from_numpy(q_out), torch.from_numpy(u_out)
+
+
+def unpack_xebit3_words(q_pack: torch.Tensor, u_pack: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Inverse of :func:`pack_xebit3_words`: ``(q_plus4 [N, K] uint8, u_minus1 [N, K//16] uint8)``."""
+    import numpy as np
+
+    if q_pack.dtype != torch.int32 or u_pack.dtype != torch.int16:
+        raise ValueError(f"q_pack/u_pack must be int32/int16, got {q_pack.dtype}/{u_pack.dtype}")
+    if q_pack.ndim != 2 or u_pack.ndim != 2:
+        raise ValueError("q_pack and u_pack must be rank-2")
+    k3, n = q_pack.shape
+    if k3 % 3 != 0:
+        raise ValueError(f"XeBit3 q_pack row count {k3} must be divisible by 3")
+    nb = k3 // 3
+    k = nb * 32
+    if tuple(u_pack.shape) != (k // 64, n) or k % 64:
+        raise ValueError(f"packed XeBit3 shape mismatch q{tuple(q_pack.shape)} u{tuple(u_pack.shape)}")
+
+    words = q_pack.detach().cpu().numpy().view(np.uint32).T.reshape(n, nb, 3)
+    shifts_2 = (2 * np.arange(16, dtype=np.uint32))[None, None, :]
+    shifts_1 = np.arange(32, dtype=np.uint32)[None, None, :]
+    lo0 = (words[:, :, 0:1] >> shifts_2) & np.uint32(0x3)
+    lo1 = (words[:, :, 1:2] >> shifts_2) & np.uint32(0x3)
+    lo = np.concatenate([lo0, lo1], axis=2)
+    hi = (words[:, :, 2:3] >> shifts_1) & np.uint32(0x1)
+    q = (lo | (hi << np.uint32(2))).astype(np.uint8).reshape(n, k)
+
+    uwords = u_pack.detach().cpu().numpy().view(np.uint16).T
+    u = np.empty((n, k // 64, 4), dtype=np.uint8)
+    for j in range(4):
+        u[:, :, j] = (uwords >> np.uint16(4 * j)) & np.uint16(0xF)
+    return torch.from_numpy(q), torch.from_numpy(u.reshape(n, k // GROUP_SIZE))
+
+
+def unpack_xebit3_reference(q_pack: torch.Tensor, u_pack: torch.Tensor) -> torch.Tensor:
+    """Independent PyTorch decoder for XeBit3 -> exact int8 ``[N, K]`` (``q * u in [-64, 48]``)."""
+    if q_pack.ndim != 2 or u_pack.ndim != 2:
+        raise ValueError("q_pack and u_pack must be rank-2")
+    if q_pack.dtype != torch.int32 or u_pack.dtype != torch.int16:
+        raise ValueError(f"q_pack/u_pack must be int32/int16, got {q_pack.dtype}/{u_pack.dtype}")
+    k3, n = q_pack.shape
+    if k3 % 3 != 0:
+        raise ValueError(f"XeBit3 q_pack row count {k3} must be divisible by 3")
+    nb = k3 // 3
+    k = nb * 32
+    if tuple(u_pack.shape) != (k // 64, n) or k % 64:
+        raise ValueError(f"packed XeBit3 shape mismatch q{tuple(q_pack.shape)} u{tuple(u_pack.shape)}")
+    dev = q_pack.device
+    rows = torch.arange(k, device=dev)
+    blk = rows // 32
+    rin = rows % 32
+    lo_row = blk * 3 + (rin // 16)
+    hi_row = blk * 3 + 2
+    lo32 = (q_pack.to(torch.int64)[lo_row, :].transpose(0, 1).contiguous()) & 0xFFFFFFFF
+    hi32 = (q_pack.to(torch.int64)[hi_row, :].transpose(0, 1).contiguous()) & 0xFFFFFFFF
+    lo_bits = ((lo32 >> ((rin % 16) * 2)) & 0x3).to(torch.int16)
+    hi_bit = ((hi32 >> rin) & 0x1).to(torch.int16)
+    q = (lo_bits | (hi_bit << 2)) - 4
+
+    u16 = (u_pack.to(torch.int64)[rows // 64, :].transpose(0, 1).contiguous()) & 0xFFFF
+    ushifts = ((rows // 16) % 4) * 4
+    u = ((u16 >> ushifts) & 0xF).to(torch.int16) + 1
+    return (q * u).to(torch.int8)
+
+
+@torch.no_grad()
+def quantize_pack_xebit3(
+    weight: torch.Tensor,
+    seed: int = HAD_SEED,
+    device: torch.device | str | None = None,
+    ratios=XEBIT3_RATIOS,
+) -> dict[str, torch.Tensor]:
+    """Quantize a BF16/FP16/FP32 ``[N, K]`` weight into canonical XeBit3 G16 tensors."""
+    if weight.ndim != 2:
+        raise ValueError(f"weight must be rank-2 [N, K], got {tuple(weight.shape)}")
+    n, k = weight.shape
+    had_block_for_k(k)
+    dev = torch.device(device) if device is not None else weight.device
+    w = weight.to(device=dev, dtype=torch.float32)
+    signs = signs_for_k(k, seed, dev).float()
+    wr = rotate_had_noperm(w, signs)
+    q, u, d = _q_u_from_logical_xebit3(wr, ratios=ratios)
+    qp, up = pack_xebit3_words(q, u)
+    return {"q_pack": qp, "u_pack": up, "d_row": d.detach().cpu().float().contiguous()}
+
+
+def pad_packed_xebit3_output_columns(
+    q_pack: torch.Tensor,
+    u_pack: torch.Tensor,
+    d_row: torch.Tensor,
+    bias_corr: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, int]:
+    """Pad XeBit3 output columns to :func:`native_padded_n` with exact-zero weights."""
+    n = int(q_pack.shape[1])
+    n_pad = native_padded_n(n)
+    if n_pad == n:
+        return q_pack, u_pack, d_row, bias_corr, 0
+    pad = n_pad - n
+    q_pad = torch.nn.functional.pad(q_pack, (0, pad), value=Q_PACK3_ZERO_LO2).contiguous()
+    # Every 3rd row (hi1 bit-plane) must be all-1s so q_plus4 = 4 -> q = 0.
+    q_pad[2::3, n:] = Q_PACK3_ZERO_HI1
     u_pad = torch.nn.functional.pad(u_pack, (0, pad), value=0).contiguous()
     d_pad = torch.nn.functional.pad(d_row, (0, pad), value=1.0).contiguous()
     bc_pad = torch.nn.functional.pad(bias_corr, (0, pad), value=0.0).contiguous() if bias_corr is not None else None
