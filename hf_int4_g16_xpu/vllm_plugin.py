@@ -50,7 +50,7 @@ from .moe_admission import (
     is_expert_packed_name,
     parse_moe_manifest,
 )
-from .ops import decode_max_m, hf_int4_g16_linear
+from .ops import FROM_ENV, decode_max_m, env_backend, env_biascorr_mode, env_linear_mode, hf_int4_g16_linear
 
 logger = init_logger("vllm.hf_int4_g16_xpu")
 
@@ -64,19 +64,12 @@ QKV_IDS = {"q": 0, "k": 1, "v": 2}
 _INT_FIELDS = ("group_size", "hadamard_block", "had_seed")
 
 
-def _env_choice(name: str, default: str, choices: set[str]) -> str:
-    v = os.environ.get(name, default).strip().lower()
-    if v not in choices:
-        raise ValueError(f"hf_int4_g16: {name}={v!r}, expected one of {sorted(choices)}")
-    return v
-
-
 def biascorr_mode() -> str:
-    return _env_choice("HF_INT4_G16_BIASCORR_MODE", "default", {"default", "off", "neg_zero"})
+    return env_biascorr_mode()
 
 
 def linear_mode() -> str:
-    return _env_choice("HF_INT4_G16_MODE", "w4a16", {"auto", "w4a16", "w4a8"})
+    return env_linear_mode()
 
 
 def _norm_key(k: str) -> str:
@@ -572,7 +565,7 @@ class HFInt4G16Config(QuantizationConfig):
                         sum(any(p.bias_corr for p in m.projections.values()) for m in moe_modules.values()))
         logger.info("hf_int4_g16: %d quantized linear modules (%d with bias_corr); biascorr_mode=%s mode=%s backend=%s",
                     len(found), sum(1 for v in found.values() if v.get("bias_corr")),
-                    biascorr_mode(), linear_mode(), os.environ.get("HF_INT4_G16_BACKEND", "auto"))
+                    biascorr_mode(), linear_mode(), env_backend())
 
     def _module_block_error(self, meta: dict[str, Any], k: int) -> str | None:
         """Why a dense manifest entry's Hadamard block disagrees with its width, if it does."""
@@ -688,7 +681,7 @@ class HFInt4G16Config(QuantizationConfig):
 
             method = HFInt4G16MoEMethod(
                 layer.moe_config, module, namespace, self.had_seed,
-                biascorr_mode(), linear_mode(), os.environ.get("HF_INT4_G16_BACKEND", "auto"), self,
+                biascorr_mode(), linear_mode(), env_backend(), self,
             )
             self.coverage.claimed_moe.add(namespace)
             return method
@@ -741,7 +734,7 @@ class HFInt4G16LinearMethod(LinearMethodBase):
         layer.hf_loaded_shards = set()
         layer.hf_processed = False
         layer.hf_has_bias_corr = self.has_bias_corr
-        layer.hf_backend = os.environ.get("HF_INT4_G16_BACKEND", "auto")
+        layer.hf_backend = env_backend()  # validated at load; apply() re-reads it at run time
         layer.hf_biascorr_mode = biascorr_mode()
         layer.hf_linear_mode = linear_mode()
         decode_max_m()  # reject an invalid HF_INT4_G16_DECODE_MAX_M at load time, not on the first forward
@@ -1055,10 +1048,10 @@ class HFInt4G16LinearMethod(LinearMethodBase):
     def apply(self, layer, x: torch.Tensor, bias: torch.Tensor | None = None):
         _require_complete_coverage(self.config)
         bc = None
-        if layer.hf_has_bias_corr and layer.hf_biascorr_mode != "off":
+        if layer.hf_has_bias_corr:
             # RowParallelLinear output is reduced across ranks.  rank 0 alone owns
             # the additive correction, exactly like vLLM's native bias handling.
-            # mode=off is a true null pointer, not a zero-filled tensor.
+            # HF_INT4_G16_BIASCORR_MODE=off is applied inside the op, per call.
             if not isinstance(layer, RowParallelLinear) or int(getattr(layer, "tp_rank", 0)) == 0:
                 bc = layer.bias_corr
         # A row-sharded TP>1 layer may not use per-rank local-amax W4A8: the
@@ -1066,10 +1059,12 @@ class HFInt4G16LinearMethod(LinearMethodBase):
         # silently become rank-partition dependent.  W4A16 remains exact under
         # block-wise row partitioning because the Hadamard blocks do not cross
         # shard boundaries.
-        mode = "w4a16" if isinstance(layer, RowParallelLinear) and int(getattr(layer, "tp_size", 1)) > 1 else layer.hf_linear_mode
+        # Row-parallel TP is fixed by the parallel config (part of vLLM's cache key);
+        # everything else resolves the env inside the op, see ops.FROM_ENV.
+        mode = "w4a16" if isinstance(layer, RowParallelLinear) and int(getattr(layer, "tp_size", 1)) > 1 else FROM_ENV
         return hf_int4_g16_linear(
             x, layer.q_pack, layer.u_pack, layer.d_row, layer.hf_signs,
-            bias=bias, bias_corr=bc, backend=layer.hf_backend, mode=mode,
+            bias=bias, bias_corr=bc, backend=FROM_ENV, mode=mode,
         )
 
 

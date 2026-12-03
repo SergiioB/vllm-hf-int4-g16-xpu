@@ -221,3 +221,87 @@ def test_moe_auto_fallback_is_reported_once_and_native_fails_closed(stubs, monke
         moe.moe_pair_gemm(x, ids, _experts(), backend="native")
     moe.moe_pair_gemm(x, ids, _experts(), backend="triton")
     assert len(log.messages) == 1
+
+
+def test_env_mode_and_backend_are_read_at_call_time(stubs, native_accepts_everything, monkeypatch):
+    """The vLLM layer passes ops.FROM_ENV, so a compiled graph that holds the call never
+    freezes the boot-time mode. vLLM 0.31 leaves plugin env vars out of its compile-cache
+    key, and a warm AOT cache replayed an earlier boot's HF_INT4_G16_MODE before this fix."""
+    ran, _ = stubs
+    x, qp, up, d, signs = _case(16, 128)
+    call = lambda: ops.hf_int4_g16_linear(x, qp, up, d, signs, backend=ops.FROM_ENV, mode=ops.FROM_ENV)
+    monkeypatch.setenv("HF_INT4_G16_MODE", "auto")
+    monkeypatch.setenv("HF_INT4_G16_BACKEND", "native")
+    call()
+    monkeypatch.setenv("HF_INT4_G16_MODE", "w4a16")
+    call()
+    monkeypatch.setenv("HF_INT4_G16_BACKEND", "triton")
+    call()
+    assert ran == ["native_w4a8", "native_w4a16_tile", "triton_w4a16"]
+    monkeypatch.setenv("HF_INT4_G16_MODE", "fp4")
+    with pytest.raises(ValueError, match="HF_INT4_G16_MODE"):
+        call()
+
+
+def test_compiled_vllm_apply_follows_env_changes_between_replays(stubs, native_accepts_everything, monkeypatch):
+    """The same check through vLLM's apply() inside one torch.compile graph: the env changes
+    between replays without a recompile, and the dispatched kernel follows it."""
+    from types import SimpleNamespace
+
+    vp = pytest.importorskip("hf_int4_g16_xpu.vllm_plugin")
+    ran, _ = stubs
+    x, qp, up, d, signs = _case(16, 128)
+    monkeypatch.setenv("HF_INT4_G16_MODE", "auto")
+    monkeypatch.setenv("HF_INT4_G16_BACKEND", "native")
+    layer = torch.nn.Module()
+    for name, t in (("q_pack", qp), ("u_pack", up), ("d_row", d), ("hf_signs", signs)):
+        layer.register_buffer(name, t, persistent=False)
+    # What load stores on the layer, so code that reads these attributes sees the boot values.
+    layer.hf_has_bias_corr, layer.hf_backend, layer.hf_linear_mode = False, "native", "auto"
+    method = vp.HFInt4G16LinearMethod.__new__(vp.HFInt4G16LinearMethod)
+    method.config = SimpleNamespace(require_complete_coverage=lambda: None)
+    graphs = []
+
+    def count_graphs(gm, example_inputs):
+        graphs.append(gm)
+        return gm.forward
+
+    torch._dynamo.reset()
+    compiled = torch.compile(lambda t: method.apply(layer, t), backend=count_graphs, fullgraph=True)
+    compiled(x)
+    monkeypatch.setenv("HF_INT4_G16_MODE", "w4a16")
+    compiled(x)
+    monkeypatch.setenv("HF_INT4_G16_BACKEND", "triton")
+    compiled(x)
+    assert len(graphs) == 1
+    assert ran == ["native_w4a8", "native_w4a16_tile", "triton_w4a16"]
+
+
+def test_env_values_are_validated_even_for_an_empty_batch(stubs, monkeypatch):
+    ran, _ = stubs
+    x, qp, up, d, signs = _case(16, 128)
+    empty = x[:0]
+    monkeypatch.setenv("HF_INT4_G16_MODE", "fp4")
+    with pytest.raises(ValueError, match="HF_INT4_G16_MODE"):
+        ops.hf_int4_g16_linear(empty, qp, up, d, signs, backend=ops.FROM_ENV, mode=ops.FROM_ENV)
+    monkeypatch.setenv("HF_INT4_G16_MODE", "auto")
+    monkeypatch.setenv("HF_INT4_G16_BACKEND", " NATIVE ")
+    assert ops.env_backend() == "native"
+    monkeypatch.setenv("HF_INT4_G16_BACKEND", "bogus")
+    with pytest.raises(ValueError, match="HF_INT4_G16_BACKEND"):
+        ops.hf_int4_g16_linear(empty, qp, up, d, signs, backend=ops.FROM_ENV, mode=ops.FROM_ENV)
+    assert ran == []
+
+
+def test_biascorr_off_is_read_per_call(monkeypatch):
+    """HF_INT4_G16_BIASCORR_MODE=off drops bias_corr inside the op, so a compiled graph that holds the
+    tensor still follows the env of the current boot."""
+    seen = []
+    monkeypatch.setattr(ops.tk, "w4a16_linear",
+                        lambda x, *a, **k: seen.append(a[5] is not None) or torch.zeros((x.shape[0], 16), dtype=x.dtype))
+    x, qp, up, d, signs = _case(2, 128)
+    bc = torch.zeros(16)
+    for mode in ("default", "off", "neg_zero"):
+        monkeypatch.setenv("HF_INT4_G16_BIASCORR_MODE", mode)
+        ops.hf_int4_g16_linear(x, qp, up, d, signs, bias_corr=bc, backend="triton", mode="w4a16")
+    assert seen == [True, False, True]
