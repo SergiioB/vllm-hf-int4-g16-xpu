@@ -42,6 +42,7 @@ from .format import (
     pad_packed_output_columns,
     sign_sha256_for_k,
     signs_for_k,
+    xebit_tier_for_version,
 )
 from .moe_admission import (
     VISION_PARTS,
@@ -215,9 +216,13 @@ class HFInt4G16Config(QuantizationConfig):
     def get_config_filenames() -> list[str]:
         return ["quantization_config.json"]
 
+    @property
+    def xebit_tier(self) -> str:
+        return xebit_tier_for_version(self.format_version)
+
     @classmethod
     def from_config(cls, config: dict[str, Any]) -> "HFInt4G16Config":
-        q = config.get("hf_int4_g16", config)
+        q = config.get("hf_int4_g16") or config.get("xebit") or config.get("xebit4") or config
         return cls(
             group_size=q.get("group_size", GROUP_SIZE),
             hadamard_block=q.get("hadamard_block", HADAMARD_BLOCK),
@@ -1112,6 +1117,22 @@ class HFInt4G16LinearMethod(LinearMethodBase):
         if n_unpadded:
             out = out[..., :n_unpadded].contiguous()
         return out
+
+
+@register_quantization_config("xebit")
+class XeBitConfig(HFInt4G16Config):
+    """Public XeBit alias for HFInt4G16Config (supports XeBit4 checkpoints)."""
+
+    def get_name(self):
+        return "xebit"
+
+
+@register_quantization_config("xebit4")
+class XeBit4Config(HFInt4G16Config):
+    """Public XeBit4 tier alias for HFInt4G16Config."""
+
+    def get_name(self):
+        return "xebit4"
 
 
 def register():

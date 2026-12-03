@@ -1,15 +1,18 @@
-# hf-int4-g16-xpu
+# XeBit (`vllm-hf-int4-g16-xpu`)
 
-> **Full Technical Report (12-family study, BiasCorr, KV compression, & live `v0.4.1` Dense + MoE serving):** [`docs/TECHNICAL-REPORT.md`](docs/TECHNICAL-REPORT.md)
+> **Official Format Family & Naming (`XeBit4` live; `XeBit3` / `XeBit2.5` / `XeBit2` roadmap):** [`docs/XEBIT-FORMAT.md`](docs/XEBIT-FORMAT.md)
+> **Full Technical Report (12-family study, BiasCorr, KV compression, & live Dense + MoE serving):** [`docs/TECHNICAL-REPORT.md`](docs/TECHNICAL-REPORT.md)
 > **Have an Arc Pro B50 / B60 / B65 / B70 (or 4×/8× rig)?** Help expand hardware coverage and submit a PR via [`docs/COMMUNITY-TESTING.md`](docs/COMMUNITY-TESTING.md) and [`community-reports/TEMPLATE.md`](community-reports/TEMPLATE.md).
 
-An out-of-tree vLLM quantization plugin for `HF-INT4-G16` (`Had128NoPerm`) weights on Intel Arc Pro B70 (`bmg_g31`, Xe2). It includes the BF16 converter, Triton and native Level Zero kernels, and the tests. It is a community plugin and is not part of upstream vLLM.
+An out-of-tree vLLM quantization plugin for **XeBit** (**`XeBit4`**, wire format `HF-INT4-G16` / `hf_int4_g16`) weights on Intel Arc Xe2 GPUs (**Arc Pro B50 / B60 / B65 / B70**, `bmg_g31` & `bmg_g21`). It includes the BF16 converter, Full-H GPTQ quantizer (dense & MoE), Triton and native Level Zero kernels, Xe2 TurboQuant KV attention, and tests. It is a community plugin and is not part of upstream vLLM.
+
+*Backward compatibility:* existing `HF-INT4-G16` checkpoints and `quant_method: "hf_int4_g16"` remain 100% supported; `v0.6.0+` also registers `"xebit"` and `"xebit4"` aliases.
 
 ## Requirements
 
-- `vllm/vllm-openai-xpu:v0.31.0` (image id `95ac815038c4`; Python 3.12.3, `torch 2.14.0+xpu`, `triton 3.8.0+xpu`, `transformers 5.17.0`)
-- One or two Intel Arc Pro B70. Other GPUs have not been tested.
-- Dense or MoE checkpoints. MoE runs on one GPU, with expert parallelism, or with block-aligned tensor parallelism; see [MoE](#moe-routed-experts).
+- `vllm/vllm-openai-xpu:v0.31.0` (image id `95ac815038c4`; Python 3.12.3, `torch 2.14.0+xpu`, `triton 3.8.0+xpu`, `transformers 5.17.0`; `transformers 5.19+` also supported for converter/GPTQ since `v0.5.3`)
+- Intel Arc Xe2 GPU(s): verified on 1×/4× **Arc Pro B70** (`bmg_g31`), 1× **Arc Pro B65** (`bmg_g31`), 2× **Arc Pro B60** (`bmg_g21`), and kernel-verified on 1× **Arc Pro B50** (`bmg_g21`); see [`community-reports/README.md`](community-reports/README.md).
+- Dense or MoE checkpoints. MoE runs on one GPU, with expert parallelism (`--enable-expert-parallel`), or with block-aligned tensor parallelism; see [MoE](#moe-routed-experts).
 
 ## Install
 
@@ -17,7 +20,7 @@ An out-of-tree vLLM quantization plugin for `HF-INT4-G16` (`Had128NoPerm`) weigh
 pip install --no-deps --no-build-isolation -e .
 ```
 
-This registers the `vllm.general_plugins` entry point, so the API server and the engine workers both load the quantization method `hf_int4_g16`. On first use, the native extension compiles into `hf_int4_g16_xpu/.torch_ext_build/`.
+This registers the `vllm.general_plugins` entry point, so the API server and the engine workers both load the quantization methods `hf_int4_g16`, `xebit`, and `xebit4` (all backed by the same fail-closed `XeBit4` loader and native kernels). On first use, the native extension compiles into `hf_int4_g16_xpu/.torch_ext_build/`.
 
 ## Convert a BF16 Checkpoint
 
