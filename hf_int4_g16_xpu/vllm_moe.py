@@ -62,7 +62,9 @@ class HFInt4G16MoEMethod(FusedMoEMethodBase):
         self.quant_config = quant_config
 
     def _fail(self, message: str) -> ValueError:
-        return ValueError(f"hf_int4_g16: MoE layer {self.namespace}: {message}")
+        full = f"hf_int4_g16: MoE layer {self.namespace}: {message}"
+        logger.error("%s", full)
+        return ValueError(full)
 
     def _check_supported(self, layer) -> None:
         moe, parallel, module = self.moe, self.moe.moe_parallel_config, self.module

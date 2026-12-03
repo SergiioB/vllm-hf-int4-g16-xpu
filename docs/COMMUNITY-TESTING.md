@@ -3,8 +3,9 @@
 All official measurements in this repository were run on **one host with 2× Intel Arc Pro B70 (`BMG-G31`)**. That leaves huge, high-impact hardware configurations untested:
 
 - **Arc Pro B60 (24 GB, `BMG-G21`)** — single card & multi-card (`Gemma-4-26B-A4B-it` ~15 GB weights and `Qwen3.8-27B` fit on 1× 24 GB!)
-- **Arc Pro B65 / B50 (16 GB, `BMG-G21`)** & consumer **Arc B580 / B570** — smaller models (`8B–14B` dense, `Gemma-4-E4B`, `Granite-4.0-h-tiny`) or multi-card
-- **4× / 8× Arc Pro B70 (`BMG-G31`)** — dense `TP=2/4/8`, high-concurrency batching, and large models
+- **Arc Pro B65 (32 GB, `BMG-G31`)** — uses the shipped `bmg_g31` binaries directly (no kernel rebuild needed); still seeking non-eager `v0.5.0` serving numbers
+- **Arc Pro B50 (16 GB, `BMG-G21`)** & consumer **Arc B580 / B570** — smaller models (`8B–14B` dense, `Gemma-4-E4B`, `Granite-4.0-h-tiny`) or multi-card
+- **4× / 8× Arc Pro B70 (`BMG-G31`)** — dense `TP=4/8`, MoE `EP=4/8`, high-concurrency batching, and large models
 - **Independent 1× B70 reproductions** — confirming stranger reproducibility on different hosts, kernels, and Linux distributions
 
 **Negative results, OOMs, driver quirks, and partial runs are just as valuable as passes.** Open a PR into [`community-reports/`](../community-reports/README.md) on `SergiioB/vllm-hf-int4-g16-xpu` (or open a [Community Hardware Report issue](https://github.com/SergiioB/vllm-hf-int4-g16-xpu/issues/new?template=community-hardware-report.md)) and we will review and merge it into the hardware compatibility table.
@@ -59,13 +60,13 @@ pip install --no-deps --no-build-isolation -e .
 
 ### 3. Rebuild native zebins ONLY if your GPU is `BMG-G21` (B50 / B60 / B580 / B570)
 
-The shipped `.bin` files in `v0.4.1` are AOT-compiled for `bmg_g31` (Arc Pro B70). On any `BMG-G21` Xe2 card (B50 / B60 / B580 / B570), rebuild the native kernels in ~20 seconds with one command:
+The shipped `.bin` files are AOT-compiled for `bmg_g31` (**Arc Pro B70 and Arc Pro B65** — both verified to run the prebuilt binaries directly without rebuilding). On any `BMG-G21` Xe2 card (B50 / B60 / B580 / B570), rebuild the native kernels in ~20 seconds with one command:
 
 ```bash
 HF_INT4_G16_OCLOC_DEVICE=bmg_g21 bash hf_int4_g16_xpu/native/build_kernels.sh
 ```
 
-*(If you have an Arc Pro B65 or another Xe2 SKU, check your device target via `clinfo` / `ocloc` and pass it in `HF_INT4_G16_OCLOC_DEVICE`. You can also test the JIT fallback with `HF_INT4_G16_BACKEND=triton`.)*
+*(Note: make sure the plugin checkout / `.torch_ext_build/` lives on an `exec`-mounted filesystem — a `noexec` scratch mount blocks loading the compiled native extension. You can also test the JIT fallback with `HF_INT4_G16_BACKEND=triton`.)*
 
 ### 4. Run the GPU test suite (fastest high-signal report!)
 
@@ -75,21 +76,33 @@ python3 -m pytest tests/ -q
 
 Record the final summary line (e.g., `970 passed, 1 skipped in ...s`) and any failing test names.
 
+*(Notes from community runs: leave `HF_INT4_G16_BACKEND` unset or `auto` for pytest so fallback tests pass, and allow **~24 GB** container RAM for a single-process full run — on 16 GB hosts, run individual test files or shards to avoid container OOM.)*
+
 ### 5. Optional: Live serve & speed check
 
-**1× B60 (24 GB) or 1× B70 (32 GB) — Gemma-4-26B-A4B-it MoE (`~15 GB` weights):**
+**Important:** Do **not** pass `--enforce-eager` when benchmarking — eager mode disables XPU graph replay and costs ~2–3× decode throughput on vLLM XPU.
+
+**1× B60 (24 GB), B65 (32 GB), or B70 (32 GB) — Gemma-4-26B-A4B-it MoE (`~15 GB` weights, `v0.5.0`):**
 ```bash
-HF_INT4_G16_BACKEND=native HF_INT4_G16_MODE=auto vllm serve   SergiioB/gemma-4-26B-A4B-it-HF-INT4-G16-GPTQ   --max-model-len 32768 --max-num-seqs 4 --gpu-memory-utilization 0.90   --kv-cache-dtype auto --trust-remote-code   --enable-auto-tool-choice --tool-call-parser gemma4
+HF_INT4_G16_BACKEND=native HF_INT4_G16_MODE=auto vllm serve \
+  SergiioB/gemma-4-26B-A4B-it-HF-INT4-G16-GPTQ \
+  --max-model-len 32768 --max-num-seqs 4 --gpu-memory-utilization 0.90 \
+  --kv-cache-dtype turboquant_k8v4 --trust-remote-code \
+  --enable-auto-tool-choice --tool-call-parser gemma4
 ```
-*(Always use `--kv-cache-dtype auto` on Gemma-4 — `fp8` KV is `2.4×` slower at 8K on vLLM XPU! On a 24 GB B60, lower `--max-model-len` to `16384` if needed.)*
+*(Use `--kv-cache-dtype turboquant_k8v4` on `v0.5.0` for best depth speed & prefill, or `--kv-cache-dtype auto` for maximum KV token count — never `fp8` KV on Gemma-4, which is `2.4×` slower at 8K on vLLM XPU. On a 24 GB B60, lower `--max-model-len` to `16384` if needed.)*
 
-**1× B70 (32 GB) — Dense models:**
-- `SergiioB/Qwen3.8-27B-HF-INT4-G16-GPTQ` (`--kv-cache-dtype fp8`)
-- `SergiioB/Nanbeige4.3-33B-HF-INT4-G16-GPTQ` (`--kv-cache-dtype fp8`)
+**1× B70 / B65 (32 GB) — Dense models:**
+- `SergiioB/Qwen3.8-27B-HF-INT4-G16-GPTQ` (`--kv-cache-dtype turboquant_k8v4` or `fp8`)
+- `SergiioB/Nanbeige4.3-33B-HF-INT4-G16-GPTQ` (`--kv-cache-dtype turboquant_k8v4` or `fp8`)
 
-**Multi-card dense `TP=2 / 4 / 8` (`v0.4.1` note):**
+**Multi-card (`TP=2 / 4 / 8` and MoE `EP=2 / 4 / 8`, `v0.5.0`):**
 - Always launch the container with the **Multi-GPU Docker flags & oneCCL env vars** from Step 1 above (including `-v /dev/dri/by-path:/dev/dri/by-path:ro`, `--cap-add SYS_PTRACE`, `--shm-size 8g`, `NEOReadDebugKeys=1` + `EnableDeferBacking=0` on `v0.31.0` / Linux `7.0` `xe` to avoid host-RAM exhaustion from 1:1 peer mirroring, and `CCL_SYCL_*_SIMPLE_THRESHOLD=4294967296`).
-- On `v0.4.1`, `RowParallelLinear` forces `W4A16`, and native `W4A16` only covers `M <= 8`. Using `HF_INT4_G16_BACKEND=auto` falls back to Triton on prefill (`M > 8`), which can make large prefill chunks slow enough to hit vLLM's 60 s shared-memory broadcast timeout at `8K+` unless `--max-num-batched-tokens 1024` (or `512`) is passed. Native `M > 8` W4A16/Digit-DPAS + MoE `EP=2/4/8` are landing in `v0.5.0`.
+- **4× B70 scaling is architecture-dependent** (verified in [`community-reports/`](../community-reports/README.md)):
+  - **MoE (`Gemma-4-26B-A4B-it`):** pass `--enable-expert-parallel` (`EP=2/4`) — plain TP is refused because `I=704` splits to `352` (not divisible by Had64). `EP=4` cuts 8K TTFT **7.4×** and scales decode to `118 tok/s`.
+  - **Pure dense (`Nanbeige4.3-33B`, Llama):** `TP=4` scales strongly (`2.78×` c1, `2.74×` c4, `847K` KV tokens).
+  - **Hybrid GDN (`Qwen3.8-27B`):** `TP=2` scales cleanly (`1.65×`), whereas `TP=4` regresses in decode on host-staged oneCCL — prefer `TP=2` per replica.
+- `v0.5.0` adds Digit-DPAS `M > 8` W4A16 prefill (fixing the `v0.4.1` `RowParallelLinear` Triton fallback slowdown). Clear `VLLM_CACHE_ROOT` once when upgrading from `v0.4.x`.
 
 ---
 
