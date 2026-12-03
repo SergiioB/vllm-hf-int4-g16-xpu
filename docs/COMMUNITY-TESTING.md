@@ -24,12 +24,26 @@ docker run --rm -it --device /dev/dri --ipc=host --shm-size 8g --network host   
 **Multi-GPU (`TP=2 / 4 / 8`) — required Docker flags & oneCCL env vars:**
 ```bash
 IMG="vllm/vllm-openai-xpu:v0.31.0@sha256:95ac815038c4b3537b173798bfe3b89bdf525a52bd653cd14d4deb01f1062be7"
-docker run --rm -it   --device /dev/dri:/dev/dri   -v /dev/dri/by-path:/dev/dri/by-path:ro   --ipc=host --shm-size 8g --cap-add SYS_PTRACE --network host   -e VLLM_WORKER_MULTIPROC_METHOD=spawn   -e CCL_SYCL_ALLREDUCE_SIMPLE_THRESHOLD=4294967296   -e CCL_SYCL_REDUCE_SCATTER_SIMPLE_THRESHOLD=4294967296   -e CCL_SYCL_ALLGATHERV_SIMPLE_THRESHOLD=4294967296   -e CCL_SYCL_ALLTOALL_TMP_BUF=1   -e CCL_KVS_IFACE=lo   -e FI_TCP_IFACE=lo   -e VLLM_HOST_IP=127.0.0.1   --entrypoint bash "$IMG"
+docker run --rm -it \
+  --device /dev/dri:/dev/dri \
+  -v /dev/dri/by-path:/dev/dri/by-path:ro \
+  --ipc=host --shm-size 8g --cap-add SYS_PTRACE --network host \
+  -e VLLM_WORKER_MULTIPROC_METHOD=spawn \
+  -e NEOReadDebugKeys=1 -e EnableDeferBacking=0 \
+  -e CCL_SYCL_ALLREDUCE_SIMPLE_THRESHOLD=4294967296 \
+  -e CCL_SYCL_REDUCE_SCATTER_SIMPLE_THRESHOLD=4294967296 \
+  -e CCL_SYCL_ALLGATHERV_SIMPLE_THRESHOLD=4294967296 \
+  -e CCL_SYCL_ALLTOALL_TMP_BUF=1 \
+  -e CCL_KVS_IFACE=lo \
+  -e FI_TCP_IFACE=lo \
+  -e VLLM_HOST_IP=127.0.0.1 \
+  --entrypoint bash "$IMG"
 ```
 
 Why every multi-GPU flag above is required on Intel Arc (`xe` / Level Zero / oneCCL):
 - **`-v /dev/dri/by-path:/dev/dri/by-path:ro`**: Docker `--device /dev/dri` omits the `/dev/dri/by-path` symlink directory. Without it, oneCCL crashes before model load with `ze_fd_manager.cpp:144 init_device_fds: opendir failed` / `onecclCommInitRank failed with code 11`.
 - **`--cap-add SYS_PTRACE`**: Permits oneCCL's cross-rank `pidfd` exchange under Docker seccomp. Without it, oneCCL logs `pidfd is not supported, fallbacks to drmfd exchange mode` and `TP=4` can hang during communicator init.
+- **`NEOReadDebugKeys=1` + `EnableDeferBacking=0`**: Diagnostic workaround for a `compute-runtime` `26.27.39122.11-0` bug shipped inside `vllm/vllm-openai-xpu:v0.31.0` on Linux `7.0` (`xe`) ([intel/compute-runtime#953](https://github.com/intel/compute-runtime/issues/953), [#980](https://github.com/intel/compute-runtime/issues/980)). Without it, whenever multiple GPUs are visible in the same Level Zero context, every device allocation is mirrored 1:1 into pinned host RAM via `xe_gem_prime_export` (e.g., ~100+ GiB of host RAM on 4× B70 at `--gpu-memory-utilization 0.90`). When host RAM runs out, Linux OOM-kills a worker and PyTorch surfaces a misleading `torch.OutOfMemoryError: XPU out of memory` despite `25+ GiB` free VRAM. Adding these two variables eliminates the 1:1 host-RAM mirror (`~100 GiB` host RAM remains free on a 125 GiB 4× B70 host at `0.90`, in both eager and graph/compile modes). *Caveat: Intel notes in `#953` that NEO debug keys are intended for debugging/workarounds rather than production; upgrading only the container runtime to `26.35.39758.10` fixed the deferred-free reclaim bug on Linux `7.0.0-34-generic` (allowing `0.90` to fit on 125 GiB RAM with `~18 GiB` free) but still mirrored ~1:1 into host RAM.*
 - **`CCL_SYCL_*_SIMPLE_THRESHOLD=4294967296` + `CCL_SYCL_ALLTOALL_TMP_BUF=1`**: Keeps collectives on host-staged simple/tmp-buffer paths instead of peer-device `zeMemOpenIpcHandle`, which the `xe` driver rejects on non-P2P topologies. **Do NOT set `CCL_ZE_IPC_EXCHANGE`, `CCL_ATL_TRANSPORT`, `FI_PROVIDER`, or `CCL_ATL_SHM`** (those overrides can force oneCCL back onto the failing IPC path).
 - **4× B70 note:** If `TP=4` still stalls on a non-P2P board where every rank sees all four cards, apply per-worker spawn-time `ZE_AFFINITY_MASK` isolation (see Cookbook [`docs/DUAL-B70-TP2.md`](https://github.com/SergiioB/intel-arc-pro-b70-inference-cookbook/blob/master/docs/DUAL-B70-TP2.md)) and report your exact startup logs.
 
@@ -74,7 +88,7 @@ HF_INT4_G16_BACKEND=native HF_INT4_G16_MODE=auto vllm serve   SergiioB/gemma-4-2
 - `SergiioB/Nanbeige4.3-33B-HF-INT4-G16-GPTQ` (`--kv-cache-dtype fp8`)
 
 **Multi-card dense `TP=2 / 4 / 8` (`v0.4.1` note):**
-- Always launch the container with the **Multi-GPU Docker flags & oneCCL env vars** from Step 1 above (including `-v /dev/dri/by-path:/dev/dri/by-path:ro`, `--cap-add SYS_PTRACE`, `--shm-size 8g`, and `CCL_SYCL_*_SIMPLE_THRESHOLD=4294967296`).
+- Always launch the container with the **Multi-GPU Docker flags & oneCCL env vars** from Step 1 above (including `-v /dev/dri/by-path:/dev/dri/by-path:ro`, `--cap-add SYS_PTRACE`, `--shm-size 8g`, `NEOReadDebugKeys=1` + `EnableDeferBacking=0` on `v0.31.0` / Linux `7.0` `xe` to avoid host-RAM exhaustion from 1:1 peer mirroring, and `CCL_SYCL_*_SIMPLE_THRESHOLD=4294967296`).
 - On `v0.4.1`, `RowParallelLinear` forces `W4A16`, and native `W4A16` only covers `M <= 8`. Using `HF_INT4_G16_BACKEND=auto` falls back to Triton on prefill (`M > 8`), which can make large prefill chunks slow enough to hit vLLM's 60 s shared-memory broadcast timeout at `8K+` unless `--max-num-batched-tokens 1024` (or `512`) is passed. Native `M > 8` W4A16/Digit-DPAS + MoE `EP=2/4/8` are landing in `v0.5.0`.
 
 ---
