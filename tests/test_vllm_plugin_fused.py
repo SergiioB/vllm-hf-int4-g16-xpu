@@ -385,7 +385,10 @@ def test_reduce_results_false_rejected_by_default(monkeypatch):
                               prefix="model.layers.0.mlp.down_proj")
 
 
-def test_row_parallel_zero_input_model_bias_and_correction():
+def test_row_parallel_zero_input_model_bias_and_correction(monkeypatch):
+    # Simultaneous architectural bias + bias_corr intentionally uses the Triton
+    # fallback (native kernels take a single bias pointer); isolate from caller env.
+    monkeypatch.setenv("HF_INT4_G16_BACKEND", "auto")
     n, k = 256, 512
     cfg = _config("layers.0.mlp", [("down_proj", n, k)])
     payload = _pack_case(n, k, 12400)

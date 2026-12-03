@@ -70,7 +70,9 @@ def test_the_reduced_head_equals_the_full_head_quantization_sliced_by_id_map(bui
     head = built["head"]
     assert torch.equal(head.q_pack, full["q_pack"].index_select(1, ids))
     assert torch.equal(head.u_pack, full["u_pack"].index_select(1, ids))
-    assert torch.equal(head.d_row, full["d_row"].index_select(0, ids))
+    # CPU SGEMM reduction order in rotate_had_noperm can vary by 1-2 ULP across
+    # batch/chunk sizes; match check_against_lm_head's tolerance on float32 d_row.
+    assert torch.allclose(head.d_row, full["d_row"].index_select(0, ids), rtol=1e-6, atol=1e-7)
     assert head.rows == KEEP and head.hidden_size == HIDDEN
 
 
@@ -343,8 +345,10 @@ def test_cli_builds_then_verifies_and_refuses_another_checkpoint(built, tmp_path
     out = tmp_path / "out.safetensors"
     assert dh.main(["build", "--model-dir", str(model), "--vocab-file", str(vocab_file), "--out", str(out)]) == 0
     assert "wrote" in capsys.readouterr().out
-    for name in dh.TENSORS:
-        assert torch.equal(getattr(dh.load_reduced_head(out), name), getattr(built["head"], name))
+    loaded = dh.load_reduced_head(out)
+    for name in ("q_pack", "u_pack", "id_map"):
+        assert torch.equal(getattr(loaded, name), getattr(built["head"], name))
+    assert torch.allclose(loaded.d_row, built["head"].d_row, rtol=1e-6, atol=1e-7)
     assert dh.main(["verify", "--artifact", str(out), "--model-dir", str(model)]) == 0
     assert dh.main(["verify", "--artifact", str(out), "--model-dir", str(model), "--full", "--no-probe"]) == 0
     other = _checkpoint(tmp_path / "other", _lm_head(seed=77))
