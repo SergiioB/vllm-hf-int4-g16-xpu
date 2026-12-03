@@ -19,6 +19,7 @@ layer geometry, so a captured XPU graph follows new routing on replay.
 """
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 
 import torch
@@ -58,6 +59,7 @@ class PackedExperts:
     d_row: torch.Tensor
     signs: torch.Tensor
     bias_corr: torch.Tensor | None = None
+    had_block: int = 0
 
     @property
     def num_experts(self) -> int:
@@ -79,6 +81,8 @@ class PackedExperts:
             # An empty bank has no expert 0 for the out-of-range path to avoid.
             raise ValueError(f"empty expert table: d_row is [E={e}, N={n}]")
         had_block_for_k(k)
+        if self.had_block not in (0, 64, 128) or (self.had_block and k % self.had_block != 0):
+            raise ValueError(f"invalid explicit had_block={self.had_block} for K={k}")
         expected = [
             ("q_pack", self.q_pack, (e, k // 8, n), torch.int32),
             ("u_pack", self.u_pack, (e, k // 64, n), torch.int16),
@@ -142,7 +146,7 @@ def moe_pair_gemm(
     if backend == "native" or (backend == "auto" and native_ok):
         return native_l0.moe_pair_native(
             x, expert_ids, experts.signs, experts.q_pack, experts.u_pack, experts.d_row,
-            experts.bias_corr, in_div, out_dtype == torch.float32,
+            experts.bias_corr, in_div, out_dtype == torch.float32, had_block=experts.had_block,
         )
     if backend == "auto":
         native_l0.log_triton_fallback_once(
@@ -152,6 +156,11 @@ def moe_pair_gemm(
     if not x.is_contiguous() or not expert_ids.is_contiguous():
         raise ValueError("MoE activations and expert ids must be contiguous")
     out = torch.empty((pairs, experts.n), device=x.device, dtype=out_dtype)
+    if experts.had_block:
+        return tk.moe_pair_gemm(
+            x, expert_ids, experts.q_pack, experts.u_pack, experts.d_row, experts.signs,
+            experts.bias_corr, in_div, out, had_block=experts.had_block,
+        )
     return tk.moe_pair_gemm(
         x, expert_ids, experts.q_pack, experts.u_pack, experts.d_row, experts.signs,
         experts.bias_corr, in_div, out,
@@ -183,9 +192,22 @@ def moe_grouped_gemm(
     """
     if out_dtype not in (torch.bfloat16, torch.float32):
         raise ValueError(f"grouped MoE out_dtype must be torch.bfloat16 or torch.float32, got {out_dtype}")
+    pairs = int(x.shape[0]) * int(in_div)
+    if (
+        os.environ.get("HF_INT4_G16_MOE_DIGIT_DPAS", "1") != "0"
+        and experts.k <= native_l0.NATIVE_K_MAX
+        and 0 < 2 * pairs <= native_l0.BLOCK2D_MAX_EXTENT
+    ):
+        return native_l0.moe_dpas_grouped_native(
+            x, experts.signs, experts.q_pack, experts.u_pack, experts.d_row,
+            experts.bias_corr, buckets, in_div, out_dtype == torch.float32,
+            had_block=experts.had_block,
+        )
     return native_l0.moe_tile_native(
-        native_l0.moe_rotate_native(x, experts.signs), experts.q_pack, experts.u_pack, experts.d_row,
+        native_l0.moe_rotate_native(x, experts.signs, had_block=experts.had_block),
+        experts.q_pack, experts.u_pack, experts.d_row,
         experts.bias_corr, buckets, in_div, out_dtype == torch.float32,
+        had_block=experts.had_block,
     )
 
 

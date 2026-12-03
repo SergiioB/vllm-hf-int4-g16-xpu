@@ -151,14 +151,17 @@ def _linear2d_impl(
     bias_corr: torch.Tensor | None = None,
     backend: str = "auto",
     mode: str = "auto",
+    had_block: int = 0,
 ) -> torch.Tensor:
     """Compute one quantized linear for rank-2 ``x``.
 
-    The Hadamard block follows from the activation width (``had_block_for_k``).
-    A caller that passes a row shard must keep the shard width a multiple of the
-    block chosen for the global K; the vLLM plugin enforces that.
+    ``had_block=0`` infers the Hadamard block from ``K`` (``had_block_for_k``).
+    A row-sharded Had64 layer whose local shard is an even multiple of 128
+    passes ``had_block=64`` explicitly so it is never rotated as Had128.
     """
     m, k, n = _validate_linear_inputs(x, q_pack, u_pack, d_row, signs, bias, bias_corr)
+    if had_block not in (0, 64, 128) or (had_block and k % had_block != 0):
+        raise ValueError(f"invalid had_block={had_block} for K={k}")
     if m == 0:
         return torch.empty((0, n), device=x.device, dtype=x.dtype)
     if mode == "auto":
@@ -181,25 +184,18 @@ def _linear2d_impl(
         )
 
     if use_native:
-        if mode == "w4a16" and m <= NATIVE_DECODE_MAX_M:
-            return native_l0.decode_native(x, signs, q_pack, u_pack, d_row, bias_corr)
-        # The native prefill chain is W4A8.  W4A16 forced mode for other M is
-        # deliberately not approximated as W4A8.
-        if mode == "w4a8":
-            return native_l0.w4a8_native(x, signs, q_pack, u_pack, d_row, bias_corr)
-        if backend == "native":
-            raise RuntimeError(
-                f"native backend has no W4A16 kernel for M={m} > {NATIVE_DECODE_MAX_M}")
-        native_l0.log_triton_fallback_once(
-            ("w4a16_m_above_decode_max",),
-            f"forced W4A16 with M={m} > {NATIVE_DECODE_MAX_M} has no native kernel; Triton runs it")
+        if mode == "w4a16":
+            if m <= NATIVE_DECODE_MAX_M:
+                return native_l0.decode_native(x, signs, q_pack, u_pack, d_row, bias_corr, had_block=had_block)
+            return native_l0.w4a16_tile_native(x, signs, q_pack, u_pack, d_row, bias_corr, had_block=had_block)
+        return native_l0.w4a8_native(x, signs, q_pack, u_pack, d_row, bias_corr, had_block=had_block)
     elif backend == "auto":
         native_l0.log_triton_fallback_once(
             (mode, n, k, str(x.dtype)), f"mode={mode}, N={n}, K={k}: {unsupported}")
 
     if mode == "w4a16":
-        return tk.w4a16_linear(x, q_pack, u_pack, d_row, signs, bias, bias_corr, x.dtype)
-    return tk.w4a8_linear(x, q_pack, u_pack, d_row, signs, bias, bias_corr, x.dtype)
+        return tk.w4a16_linear(x, q_pack, u_pack, d_row, signs, bias, bias_corr, x.dtype, had_block=had_block)
+    return tk.w4a8_linear(x, q_pack, u_pack, d_row, signs, bias, bias_corr, x.dtype, had_block=had_block)
 
 
 @torch.library.custom_op("hf_int4_g16_xpu::linear2d", mutates_args=())
@@ -213,12 +209,13 @@ def _linear2d_custom(
     bias_corr: torch.Tensor | None,
     backend: str,
     mode: str,
+    had_block: int = 0,
 ) -> torch.Tensor:
-    return _linear2d_impl(x, q_pack, u_pack, d_row, signs, bias, bias_corr, backend, mode)
+    return _linear2d_impl(x, q_pack, u_pack, d_row, signs, bias, bias_corr, backend, mode, had_block)
 
 
 @_linear2d_custom.register_fake
-def _linear2d_fake(x, q_pack, u_pack, d_row, signs, bias, bias_corr, backend, mode):
+def _linear2d_fake(x, q_pack, u_pack, d_row, signs, bias, bias_corr, backend, mode, had_block=0):
     if x.ndim != 2:
         raise ValueError(f"expected rank-2 input, got {tuple(x.shape)}")
     return torch.empty((x.shape[0], d_row.shape[0]), device=x.device, dtype=x.dtype)
@@ -234,20 +231,21 @@ def hf_int4_g16_linear2d(
     bias_corr: torch.Tensor | None = None,
     backend: str = "auto",
     mode: str = "auto",
+    had_block: int = 0,
 ) -> torch.Tensor:
     """Compute one quantized linear for rank-2 ``x``.
 
     ``mode='auto'`` uses fused W4A16 decode for M up to ``HF_INT4_G16_DECODE_MAX_M``
     (4 by default, 8 on request) and W4A8 DPAS for larger batches.  ``mode='w4a16'``
-    or ``'w4a8'`` forces the math path; forced W4A16 uses the native decode for M up
-    to 8.
+    or ``'w4a8'`` forces the math path; forced W4A16 uses fused native decode for
+    M up to 8 and tiled native W4A16 for M > 8.
     """
     if torch.compiler.is_compiling():
-        return _linear2d_custom(x, q_pack, u_pack, d_row, signs, bias, bias_corr, backend, mode)
+        return _linear2d_custom(x, q_pack, u_pack, d_row, signs, bias, bias_corr, backend, mode, had_block)
     # Eager decode is latency-critical.  Python custom-op dispatch costs roughly
     # 90 us/call in this container; use the same implementation directly in
     # eager mode and reserve the opaque op for Dynamo/fullgraph tracing.
-    return _linear2d_impl(x, q_pack, u_pack, d_row, signs, bias, bias_corr, backend, mode)
+    return _linear2d_impl(x, q_pack, u_pack, d_row, signs, bias, bias_corr, backend, mode, had_block)
 
 
 def hf_int4_g16_linear(
@@ -260,11 +258,12 @@ def hf_int4_g16_linear(
     bias_corr: torch.Tensor | None = None,
     backend: str = "auto",
     mode: str = "auto",
+    had_block: int = 0,
 ) -> torch.Tensor:
     """N-dimensional input wrapper matching ``torch.nn.functional.linear`` semantics."""
     sh = x.shape
     x2 = x.reshape(-1, sh[-1])
     y = hf_int4_g16_linear2d(
-        x2, q_pack, u_pack, d_row, signs, bias, bias_corr, backend=backend, mode=mode
+        x2, q_pack, u_pack, d_row, signs, bias, bias_corr, backend=backend, mode=mode, had_block=had_block
     )
     return y.reshape(*sh[:-1], y.shape[-1])

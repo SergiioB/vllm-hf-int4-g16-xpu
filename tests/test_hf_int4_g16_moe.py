@@ -189,11 +189,14 @@ def test_each_activation_is_identified_bit_exactly(activation):
     w13 = PackedExperts(w13.q_pack, w13.u_pack, w13.d_row * 25, w13.signs)
     x, weights, ids = (t.to(DEV) for t in inputs)
     got = _run(inputs, (w13, w2), activation)
+    from hf_int4_g16_xpu import native_l0
+    from hf_int4_g16_xpu.moe import moe_grouped_gemm
     flat = ids.reshape(-1).to(torch.int32)
-    gate, up = moe_pair_gemm(x, flat, w13, 3, torch.bfloat16).chunk(2, dim=-1)
+    buckets = native_l0.moe_bucket_native(flat, w13.num_experts)
+    gate, up = moe_grouped_gemm(x, buckets, w13, 3, torch.bfloat16).chunk(2, dim=-1)
     for name, function in ACTIVATIONS.items():
         inner = (function(gate.float()) * up.float()).bfloat16()
-        y = moe_pair_gemm(inner, flat, w2, 1, torch.float32).reshape(64, 3, 256)
+        y = moe_grouped_gemm(inner, buckets, w2, 1, torch.float32).reshape(64, 3, 256)
         rebuilt = (y * weights.float()[:, :, None]).sum(dim=1).bfloat16()
         assert torch.equal(_bits(got), _bits(rebuilt)) == (name == activation), name
 
@@ -226,10 +229,13 @@ def test_expert_outputs_stay_fp32_until_one_final_cast():
     inputs, (w13, w2), _ = _moe_case(64, 16, 8, 256, 192, True, seed=808)
     x, weights, ids = (t.to(DEV) for t in inputs)
     got = _run(inputs, (w13, w2), "silu")
+    from hf_int4_g16_xpu import native_l0
+    from hf_int4_g16_xpu.moe import moe_grouped_gemm
     flat = ids.reshape(-1).to(torch.int32)
-    gate, up = moe_pair_gemm(x, flat, w13, 8, torch.bfloat16).chunk(2, dim=-1)
+    buckets = native_l0.moe_bucket_native(flat, w13.num_experts)
+    gate, up = moe_grouped_gemm(x, buckets, w13, 8, torch.bfloat16).chunk(2, dim=-1)
     inner = (F.silu(gate.float()) * up.float()).bfloat16()
-    y = moe_pair_gemm(inner, flat, w2, 1, torch.float32).reshape(64, 8, 256)
+    y = moe_grouped_gemm(inner, buckets, w2, 1, torch.float32).reshape(64, 8, 256)
     once = (y * weights.float()[:, :, None]).sum(dim=1).bfloat16()
     per_expert = (y.bfloat16() * weights.bfloat16()[:, :, None]).sum(dim=1, dtype=torch.float32).bfloat16()
     assert torch.equal(_bits(got), _bits(once))
@@ -255,10 +261,54 @@ def test_expert_ids_outside_range_contribute_zero(backend):
 
 
 @pytest.mark.parametrize("chunk", [1, 5, 32])
-def test_token_chunking_is_bit_identical(chunk):
+def test_token_chunking_is_bit_identical_on_the_simt_path(monkeypatch, chunk):
+    """The SIMT grouped and pair kernels share one FP32 reduction order, so with
+    Digit-DPAS off a token gives the same bits whatever batch it lands in."""
+    monkeypatch.setenv("HF_INT4_G16_MOE_DIGIT_DPAS", "0")
     inputs, stacks, _ = _moe_case(33, 16, 8, 256, 192, True, seed=1001)
     assert torch.equal(_bits(_run(inputs, stacks, "silu")),
                        _bits(_run(inputs, stacks, "silu", chunk_tokens=chunk)))
+
+
+@pytest.mark.parametrize("chunk", [1, 5, 32])
+def test_token_chunking_with_digit_dpas(chunk):
+    # Within the grouped Digit-DPAS path (all chunks >= GROUPED_MIN_TOKENS), chunking is bit-identical.
+    # Crossing GROUPED_MIN_TOKENS switches between Digit-DPAS XMX and SIMT pair (Class 2, rel_l2 < 2e-3).
+    inputs, stacks, _ = _moe_case(48, 16, 8, 256, 192, True, seed=1001)
+    full = _run(inputs, stacks, "silu")
+    chunked = _run(inputs, stacks, "silu", chunk_tokens=chunk)
+    if chunk >= 16 and 48 % chunk == 0:
+        assert torch.equal(_bits(full), _bits(chunked))
+    else:
+        assert _rel(chunked.float(), full.double()) < 2e-3
+    # Same-path grouped chunking (chunk=16 on M=48) is strictly bit-identical.
+    assert torch.equal(_bits(full), _bits(_run(inputs, stacks, "silu", chunk_tokens=16)))
+
+
+@pytest.mark.parametrize("m", [64, 512])
+def test_moe_grouped_digit_dpas_matches_pair_gemm_gemma4_shape(m):
+    """Grouped MoE Digit-DPAS matches moe_pair_gemm (< 2e-3) on Gemma-4 E=128, top_k=8, H=2816, I=704."""
+    E, topk, H, I = 128, 8, 2816, 704
+    g = _gen(5050 + m)
+    q13 = torch.randint(-2**31, 2**31 - 1, (E, H // 8, 2 * I), generator=g, dtype=torch.int32).to(DEV)
+    u13 = torch.randint(-2**15, 2**15 - 1, (E, H // 64, 2 * I), generator=g, dtype=torch.int16).to(DEV)
+    d13 = (torch.rand((E, 2 * I), generator=g) * 0.0005 + 0.0001).float().to(DEV)
+    bc13 = (torch.randn((E, 2 * I), generator=g) * 0.01).float().to(DEV)
+    q2 = torch.randint(-2**31, 2**31 - 1, (E, I // 8, H), generator=g, dtype=torch.int32).to(DEV)
+    u2 = torch.randint(-2**15, 2**15 - 1, (E, I // 64, H), generator=g, dtype=torch.int16).to(DEV)
+    d2 = (torch.rand((E, H), generator=g) * 0.0005 + 0.0001).float().to(DEV)
+    bc2 = (torch.randn((E, H), generator=g) * 0.01).float().to(DEV)
+    w13 = PackedExperts(q13, u13, d13, signs_for_k(H, device=DEV), bc13)
+    w2 = PackedExperts(q2, u2, d2, signs_for_k(I, device=DEV), bc2)
+    x = torch.randn((m, H), generator=g).bfloat16().to(DEV)
+    weights, ids = _routing(m, E, topk, 6060 + m)
+    weights, ids = weights.to(DEV), ids.to(DEV)
+    got = hf_int4_g16_moe(x, weights, ids, w13, w2, "gelu_tanh", backend="native").cpu()
+    # Compare against moe_pair_gemm (force pair via grouped_min_tokens=m+1)
+    want = hf_int4_g16_moe(x, weights, ids, w13, w2, "gelu_tanh", backend="native", grouped_min_tokens=m + 1).cpu()
+    rel = _rel(got.float(), want.double())
+    assert rel < 2e-3, f"Gemma-4 MoE Digit-DPAS M={m} vs pair rel_l2={rel}"
+
 
 
 def test_empty_batch():
