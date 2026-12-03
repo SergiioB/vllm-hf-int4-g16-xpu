@@ -43,6 +43,14 @@ def embed_scale_of(embed: nn.Module | None) -> float | None:
     return scale
 
 
+def build_rotary_emb(rotary_cls: type[nn.Module], config: Any, device: torch.device | str) -> nn.Module:
+    """Instantiate a transformers ``*RotaryEmbedding`` across 5.17 (``device=``) and 5.19+ (no ``device=``)."""
+    params = inspect.signature(rotary_cls.__init__).parameters
+    if "device" in params:
+        return rotary_cls(config=config, device=device)
+    return rotary_cls(config=config).to(device=device)
+
+
 @dataclass
 class CalibrationData:
     rows: list[list[int]]
@@ -500,7 +508,7 @@ def stream_calibration_means(
         rotary_pos_ids = pos4[1:].contiguous()
     pos_emb = None
     if rotary_cls is not None:
-        rotary = rotary_cls(config=cfg, device=dev)
+        rotary = build_rotary_emb(rotary_cls, cfg, dev)
         if "layer_type" in inspect.signature(rotary.forward).parameters:
             # Separate local/global RoPE per attention type (Gemma family).
             pos_emb = {lt: rotary(hidden, rotary_pos_ids, lt) for lt in sorted(set(layer_types))}
