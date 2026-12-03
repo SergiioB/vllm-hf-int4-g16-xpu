@@ -281,3 +281,44 @@ def unpack_hf_int4_reference(q_pack: torch.Tensor, u_pack: torch.Tensor) -> torc
     ushifts = (((rows // 16) % 4) * 4).to(q_pack.device)
     u = ((u16 >> ushifts) & 0xF).to(torch.int16) + 1
     return (q * u).to(torch.int8)
+
+
+# Packed int32 word encoding eight signed-zero nibbles (q + 8 = 8 -> 0x88888888).
+Q_PACK_ZERO_WORD = -0x77777778
+
+
+def native_padded_n(n: int) -> int:
+    """Smallest output width ``>= 32`` and divisible by ``16``.
+
+    Native Xe2 2D block-IO kernels require ``N % 16 == 0`` (and ``N >= 32`` for
+    W4A8 / Digit-DPAS).  Padding unaligned local shards (e.g. ``Qwen3.8-27B``
+    ``in_proj_ba`` ``N=24`` at TP=4, or Granite ``Mamba in_proj`` ``N=1064``)
+    keeps them on the native path; callers slice ``out[..., :n]``.
+    """
+    n = int(n)
+    if n <= 0:
+        raise ValueError(f"output width N must be positive, got {n}")
+    return max(32, ((n + 15) // 16) * 16)
+
+
+def pad_packed_output_columns(
+    q_pack: torch.Tensor,
+    u_pack: torch.Tensor,
+    d_row: torch.Tensor,
+    bias_corr: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, int]:
+    """Pad packed output columns to :func:`native_padded_n` with exact-zero weights.
+
+    Returns ``(q_pack, u_pack, d_row, bias_corr, n_unpadded)`` where
+    ``n_unpadded == 0`` indicates no padding was needed.
+    """
+    n = int(q_pack.shape[1])
+    n_pad = native_padded_n(n)
+    if n_pad == n:
+        return q_pack, u_pack, d_row, bias_corr, 0
+    pad = n_pad - n
+    q_pad = torch.nn.functional.pad(q_pack, (0, pad), value=Q_PACK_ZERO_WORD).contiguous()
+    u_pad = torch.nn.functional.pad(u_pack, (0, pad), value=0).contiguous()
+    d_pad = torch.nn.functional.pad(d_row, (0, pad), value=1.0).contiguous()
+    bc_pad = torch.nn.functional.pad(bias_corr, (0, pad), value=0.0).contiguous() if bias_corr is not None else None
+    return q_pad, u_pad, d_pad, bc_pad, n

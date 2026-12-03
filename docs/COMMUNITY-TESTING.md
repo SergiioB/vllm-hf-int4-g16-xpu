@@ -3,10 +3,12 @@
 All official measurements in this repository were run on **one host with 2× Intel Arc Pro B70 (`BMG-G31`)**. That leaves huge, high-impact hardware configurations untested:
 
 - **Arc Pro B60 (24 GB, `BMG-G21`)** — single card & multi-card (`Gemma-4-26B-A4B-it` ~15 GB weights and `Qwen3.8-27B` fit on 1× 24 GB!)
-- **Arc Pro B65 (32 GB, `BMG-G31`)** — uses the shipped `bmg_g31` binaries directly (no kernel rebuild needed); still seeking non-eager `v0.5.0` serving numbers
-- **Arc Pro B50 (16 GB, `BMG-G21`)** & consumer **Arc B580 / B570** — smaller models (`8B–14B` dense, `Gemma-4-E4B`, `Granite-4.0-h-tiny`) or multi-card
+- **Arc Pro B65 (32 GB, `BMG-G31`)** — uses the shipped `bmg_g31` binaries directly (no kernel rebuild needed); still seeking non-eager `v0.5.1+` serving numbers
+- **Arc Pro B50 (16 GB, `BMG-G21`)** & consumer **Arc B580 / B570** — target compact checkpoints such as `Qwen3.5-9B` (`~8.5 GiB` disk / `7.2 GiB` text-only VRAM) or `Qwen3.5-4B` (tracked in [#19](https://github.com/SergiioB/vllm-hf-int4-g16-xpu/issues/19); `Gemma-4-E4B` is refused by the quantizer due to per-layer embeddings / KV-shared layers)
 - **4× / 8× Arc Pro B70 (`BMG-G31`)** — dense `TP=4/8`, MoE `EP=4/8`, high-concurrency batching, and large models
 - **Independent 1× B70 reproductions** — confirming stranger reproducibility on different hosts, kernels, and Linux distributions
+
+*(Platform note: **Linux with the `xe` driver (`/dev/dri`) is required**. Windows / WSL is not supported by the vLLM XPU container because WSL exposes `/dev/dxg`, not `/dev/dri`; see [#8](https://github.com/SergiioB/vllm-hf-int4-g16-xpu/issues/8) for external Windows Level Zero multi-B70 host-USM notes.)*
 
 **Negative results, OOMs, driver quirks, and partial runs are just as valuable as passes.** Open a PR into [`community-reports/`](../community-reports/README.md) on `SergiioB/vllm-hf-int4-g16-xpu` (or open a [Community Hardware Report issue](https://github.com/SergiioB/vllm-hf-int4-g16-xpu/issues/new?template=community-hardware-report.md)) and we will review and merge it into the hardware compatibility table.
 
@@ -101,7 +103,7 @@ HF_INT4_G16_BACKEND=native HF_INT4_G16_MODE=auto vllm serve \
 - **4× B70 scaling is architecture-dependent** (verified in [`community-reports/`](../community-reports/README.md)):
   - **MoE (`Gemma-4-26B-A4B-it`):** pass `--enable-expert-parallel` (`EP=2/4`) — plain TP is refused because `I=704` splits to `352` (not divisible by Had64). `EP=4` cuts 8K TTFT **7.4×** and scales decode to `118 tok/s`.
   - **Pure dense (`Nanbeige4.3-33B`, Llama):** `TP=4` scales strongly (`2.78×` c1, `2.74×` c4, `847K` KV tokens).
-  - **Hybrid GDN (`Qwen3.8-27B`):** `TP=2` scales cleanly (`1.65×`), whereas `TP=4` regresses in decode on host-staged oneCCL — prefer `TP=2` per replica.
+  - **Hybrid GDN (`Qwen3.8-27B`):** `TP=2` scales cleanly (`1.65×`). On `v0.5.0`/`v0.5.1`, `TP=4` regressed in decode (leading cause under investigation in [#17](https://github.com/SergiioB/vllm-hf-int4-g16-xpu/issues/17): `gdn.in_proj_ba` splits to `N=24` per rank, hitting Triton fallback 48×/token); **`v0.5.2` pads narrow/non-16-aligned output shards to `max(32, ceil16(N))`** with exact-zero columns to keep them on the native path — re-verification on 4× B70 is pending.
 - `v0.5.0` adds Digit-DPAS `M > 8` W4A16 prefill (fixing the `v0.4.1` `RowParallelLinear` Triton fallback slowdown). Clear `VLLM_CACHE_ROOT` once when upgrading from `v0.4.x`.
 
 ---

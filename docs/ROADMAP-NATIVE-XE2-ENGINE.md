@@ -17,7 +17,10 @@ Not measured: how much of that decode time is host overhead, and how much VRAM P
 2. Reads the published `HF-INT4-G16` safetensors unchanged (`q_pack`, `u_pack`, `d_row`, `bias_corr`, signs).
 3. Loads the same zebins this plugin ships for `bmg_g31` and `bmg_g21`.
 4. Records a whole decode step in one command list: no host round trip per layer.
-5. Multi-GPU through Level Zero peer copies instead of oneCCL.
+5. Multi-GPU through Level Zero peer copies (with host-USM fallback) instead of oneCCL. Guardrails from community 4× B70 Level Zero findings ([#8](https://github.com/SergiioB/vllm-hf-int4-g16-xpu/issues/8)):
+   - Query `zeDeviceCanAccessPeer` at init and fall back to host-staged USM exchange whenever peer access is unavailable (`0`, e.g., non-P2P boards or Windows Level Zero).
+   - Any kernel polling a host-USM flag must issue a system-scope acquire fence on every iteration (and carry a stale-word conformance test); avoid GPU-side spin-waits that block other queues on B70's single compute engine.
+   - Keep one Level Zero context per card (one process or dedicated thread per card); do not contend multiple threads launching into one shared context.
 6. An OpenAI-compatible HTTP server with a tokenizer.
 7. First models: Gemma-4-26B-A4B, Qwen3.8-27B and Nanbeige4.3-33B, the three v0.5.0 routes.
 8. Linux and Windows builds.
