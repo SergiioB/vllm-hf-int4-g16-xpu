@@ -1,12 +1,12 @@
 # XeBit (`vllm-hf-int4-g16-xpu`)
 
-> **Official Format Family & Naming (`XeBit4` live; `XeBit3` / `XeBit2.5` / `XeBit2` roadmap):** [`docs/XEBIT-FORMAT.md`](docs/XEBIT-FORMAT.md)
+> **Official Format Family & Naming (`XeBit4`, `XeBit3`, `XeBit<X.Y>m` live in `v0.7.0`; `XeBit2.5`/`XeBit2` roadmap):** [`docs/XEBIT-FORMAT.md`](docs/XEBIT-FORMAT.md)
 > **Full Technical Report (12-family study, BiasCorr, KV compression, & live Dense + MoE serving):** [`docs/TECHNICAL-REPORT.md`](docs/TECHNICAL-REPORT.md)
 > **Have an Arc Pro B50 / B60 / B65 / B70 (or 4×/8× rig)?** Help expand hardware coverage and submit a PR via [`docs/COMMUNITY-TESTING.md`](docs/COMMUNITY-TESTING.md) and [`community-reports/TEMPLATE.md`](community-reports/TEMPLATE.md).
 
-An out-of-tree vLLM quantization plugin for **XeBit** (**`XeBit4`**, wire format `HF-INT4-G16` / `hf_int4_g16`) weights on Intel Arc Xe2 GPUs (**Arc Pro B50 / B60 / B65 / B70**, `bmg_g31` & `bmg_g21`). It includes the BF16 converter, Full-H GPTQ quantizer (dense & MoE), Triton and native Level Zero kernels, Xe2 TurboQuant KV attention, and tests. It is a community plugin and is not part of upstream vLLM.
+An out-of-tree vLLM quantization plugin for **XeBit** (**`XeBit4`** / `hf_int4_g16`, **`XeBit3`** / `xebit3_g16/1`, and mixed **`XeBit<X.Y>m`** / `xebit_mixed/1`) weights on Intel Arc Xe2 GPUs (**Arc Pro B50 / B60 / B65 / B70**, `bmg_g31` & `bmg_g21`). It includes the BF16 converter, Full-H GPTQ quantizer (dense & MoE), Triton and native Level Zero kernels, Xe2 TurboQuant KV attention, and tests. It is a community plugin and is not part of upstream vLLM.
 
-*Backward compatibility:* existing `HF-INT4-G16` checkpoints and `quant_method: "hf_int4_g16"` remain 100% supported; `v0.6.0+` also registers `"xebit"` and `"xebit4"` aliases.
+*Backward compatibility:* existing `HF-INT4-G16` checkpoints and `quant_method: "hf_int4_g16"` remain 100% supported; `v0.7.0` registers `"xebit"`, `"xebit4"`, and `"xebit3"` alongside `"hf_int4_g16"`.
 
 ## Requirements
 
@@ -20,7 +20,7 @@ An out-of-tree vLLM quantization plugin for **XeBit** (**`XeBit4`**, wire format
 pip install --no-deps --no-build-isolation -e .
 ```
 
-This registers the `vllm.general_plugins` entry point, so the API server and the engine workers both load the quantization methods `hf_int4_g16`, `xebit`, and `xebit4` (all backed by the same fail-closed `XeBit4` loader and native kernels). On first use, the native extension compiles into `hf_int4_g16_xpu/.torch_ext_build/`.
+This registers the `vllm.general_plugins` entry point, so the API server and the engine workers load the quantization methods `hf_int4_g16`, `xebit`, `xebit4`, and `xebit3` (covering `XeBit4`, `XeBit3`, and per-module mixed `XeBit<X.Y>m` checkpoints under one fail-closed loader). On first use, the native extension compiles into `hf_int4_g16_xpu/.torch_ext_build/`.
 
 ## Convert a BF16 Checkpoint
 
