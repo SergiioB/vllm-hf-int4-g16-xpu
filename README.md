@@ -1,12 +1,19 @@
 # XeBit (`vllm-hf-int4-g16-xpu`)
 
-> **Official Format Family & Naming (`XeBit4`, `XeBit3`, `XeBit<X.Y>m` live in `v0.7.0`; `XeBit2.5`/`XeBit2` roadmap):** [`docs/XEBIT-FORMAT.md`](docs/XEBIT-FORMAT.md)
+> **Official Format Family & Naming (`XeBit4`, `XeBit3`, `XeBit<X.Y>m` native Level-Zero live in `v0.8.0`; `XeBit2.5`/`XeBit2` roadmap):** [`docs/XEBIT-FORMAT.md`](docs/XEBIT-FORMAT.md)
+> **Standalone Native Xe2 Engine (`xe-serve v0.2.0`, up to `152.2 tok/s` on 1× B70 with `XeBit3.6m` + `DFlash-2`):** [`SergiioB/xe-serve`](https://github.com/SergiioB/xe-serve)
 > **Full Technical Report (12-family study, BiasCorr, KV compression, & live Dense + MoE serving):** [`docs/TECHNICAL-REPORT.md`](docs/TECHNICAL-REPORT.md)
 > **Have an Arc Pro B50 / B60 / B65 / B70 (or 4×/8× rig)?** Help expand hardware coverage and submit a PR via [`docs/COMMUNITY-TESTING.md`](docs/COMMUNITY-TESTING.md) and [`community-reports/TEMPLATE.md`](community-reports/TEMPLATE.md).
 
-An out-of-tree vLLM quantization plugin for **XeBit** (**`XeBit4`** / `hf_int4_g16`, **`XeBit3`** / `xebit3_g16/1`, and mixed **`XeBit<X.Y>m`** / `xebit_mixed/1`) weights on Intel Arc Xe2 GPUs (**Arc Pro B50 / B60 / B65 / B70**, `bmg_g31` & `bmg_g21`). It includes the BF16 converter, Full-H GPTQ quantizer (dense & MoE), Triton and native Level Zero kernels, Xe2 TurboQuant KV attention, and tests. It is a community plugin and is not part of upstream vLLM.
+An out-of-tree vLLM quantization plugin for **XeBit** (**`XeBit4`** / `hf_int4_g16`, **`XeBit3`** / `xebit3_g16/1`, and mixed **`XeBit<X.Y>m`** / `xebit_mixed/1`) weights on Intel Arc Xe2 GPUs (**Arc Pro B50 / B60 / B65 / B70**, `bmg_g31` & `bmg_g21`). It includes the BF16 converter, Full-H GPTQ quantizer (dense & MoE), Triton and 0-spill native Level Zero kernels (`XeBit4` & `XeBit3`), Xe2 TurboQuant KV attention, and tests. It is a community plugin and is not part of upstream vLLM.
 
-*Backward compatibility:* existing `HF-INT4-G16` checkpoints and `quant_method: "hf_int4_g16"` remain 100% supported; `v0.7.0` registers `"xebit"`, `"xebit4"`, and `"xebit3"` alongside `"hf_int4_g16"`.
+*Backward compatibility:* existing `HF-INT4-G16` checkpoints and `quant_method: "hf_int4_g16"` remain 100% supported; `v0.7.0+` registers `"xebit"`, `"xebit4"`, and `"xebit3"` alongside `"hf_int4_g16"`.
+
+### Public XeBit3 / XeBit3.6m Checkpoints (Hugging Face)
+
+- [`SergiioB/Qwen3.8-27B-XeBit3.6m`](https://huggingface.co/SergiioB/Qwen3.8-27B-XeBit3.6m) (`d8abebb36c491cf5e1fa6a28b585dfd4fb688a9d`) — mixed `xebit_mixed/1` (`3.595 bpw`, `10.19 GiB` decoder, beats 4-bit `GPTQ-G128` on both WT2 and Code KL; `--quantization xebit`)
+- [`SergiioB/Qwen3.8-27B-XeBit3`](https://huggingface.co/SergiioB/Qwen3.8-27B-XeBit3) (`dbb977dd21ab83a457cf7f6b6daa77ea2ee3f5dc`) — pure `xebit3_g16/1` (`3.255 bpw`, `9.23 GiB` decoder; `--quantization xebit3`)
+- [`SergiioB/Qwen3.8-27B-DFlash2-XeBit4`](https://huggingface.co/SergiioB/Qwen3.8-27B-DFlash2-XeBit4) (`a07cab35a0b0b641d12245f68fb91fe7a9317143`) — `XeBit4` DFlash-2 speculative drafter + `lm_head_hfg16_int4_k32768.safetensors` for [`xe-serve`](https://github.com/SergiioB/xe-serve)
 
 ## Requirements
 
@@ -76,8 +83,10 @@ The Hadamard block follows from each projection's input width `K`: 128 when `K %
 
 | Format | Contents | Loads in |
 |---|---|---|
-| `hf_int4_g16/1` | Dense, Had128 only. Same bytes as 0.1.0 writes. | 0.1.0 to 0.5.0 |
-| `hf_int4_g16/2` | Any Had64 projection or packed experts. | 0.2.0 to 0.5.0 |
+| `hf_int4_g16/1` | Dense `XeBit4`, Had128 only. Same bytes as 0.1.0 writes. | `0.1.0+` |
+| `hf_int4_g16/2` | `XeBit4` with any Had64 projection or packed MoE experts. | `0.2.0+` |
+| `xebit3_g16/1` | Dense `XeBit3` (`3.255 bpw`, zero-waste `2b+1b` split, Had128/Had64). | `0.7.0+` (Triton), `0.8.0+` (native L0) |
+| `xebit_mixed/1` | Per-module mixed `XeBit4` + `XeBit3` (e.g. `XeBit3.6m`, Had128/Had64). | `0.7.0+` (Triton), `0.8.0+` (native L0) |
 
 A `/2` manifest must carry exactly `"had_block_rule": "per projection: 128 if K % 128 == 0 else 64"` and no top-level `hadamard_block`. Per-module entries carry `had_block` only. Integer fields must be JSON integers: `64.0` and `true` are rejected. Another block schedule, such as Had128 blocks with a Had64 tail, needs a new format version.
 
