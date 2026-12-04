@@ -28,11 +28,11 @@ New public checkpoints follow one short, consistent pattern:
 ```
 
 Examples:
-- `SergiioB/Qwen3.5-9B-XeBit4`
-- `SergiioB/Gemma-4-26B-A4B-it-XeBit4`
-- `SergiioB/Qwen3.8-27B-XeBit3` *(planned)*
+- [`SergiioB/Qwen3.8-27B-XeBit3.6m`](https://huggingface.co/SergiioB/Qwen3.8-27B-XeBit3.6m) *(live — `d8abebb36c491cf5e1fa6a28b585dfd4fb688a9d`)*
+- [`SergiioB/Qwen3.8-27B-XeBit3`](https://huggingface.co/SergiioB/Qwen3.8-27B-XeBit3) *(live — `dbb977dd21ab83a457cf7f6b6daa77ea2ee3f5dc`)*
+- [`SergiioB/Qwen3.8-27B-DFlash2-XeBit4`](https://huggingface.co/SergiioB/Qwen3.8-27B-DFlash2-XeBit4) *(live — `a07cab35a0b0b641d12245f68fb91fe7a9317143`, DFlash-2 drafter + `lm_head_hfg16_int4_k32768.safetensors`)*
+- `SergiioB/Qwen3.5-9B-XeBit4` *(planned)*
 - `SergiioB/Nemotron-3.5-Bolt-74B-XeBit2.5` *(planned)*
-- `SergiioB/Qwen3.8-Flash-Next-XeBit3.2m` *(planned)*
 
 **What stays out of the repo name:** `-HF-`, `-G16`, `-GPTQ`, `-BC`, `-sym`. Calibration details, solver mode (`full_h_uncentered_gptq_v1`), Hadamard block rule, and per-tensor SHA-256 digests live inside `quantization_config.json`, `tensor_sha256_manifest.json`, and the model card.
 
@@ -54,11 +54,11 @@ Examples:
 
 ---
 
-## 4. Quick Intel Arc Fit Guide (`XeBit4` today)
+## 4. Quick Intel Arc Fit Guide (`v0.8.0` — `XeBit4`, `XeBit3.6m`, `XeBit3`)
 
-| GPU | VRAM | `ocloc` Target | What Fits Comfortably Today (`XeBit4`) |
+| GPU | VRAM | `ocloc` Target | What Fits Comfortably Today |
 |---|---|---|---|
-| **Arc B580** | 12 GB | `bmg_g21` (rebuild) | Up to ~9B (`Qwen3.5-9B-XeBit4` ~7.2 GiB text-only + ~68K–170K KV) or 4B |
-| **Arc Pro B50** | 16 GB | `bmg_g21` (rebuild) | Up to ~9B–14B (`Qwen3.5-9B-XeBit4` + up to 262K KV with `turboquant_k8v4`) |
-| **Arc Pro B60** | 24 GB | `bmg_g21` (rebuild) | 1× card: `Gemma-4-26B-A4B` (`~15 GiB`); 2× cards (`TP=2`): `Qwen3.8-27B` / `Nanbeige4.3-33B` |
-| **Arc Pro B65 / B70** | 32 GB | `bmg_g31` (prebuilt) | 1× card: `Gemma-4-26B-A4B`, `Qwen3.8-27B`, `Nanbeige4.3-33B` (up to 262K ctx); 4× cards: MoE `EP=4` & dense `TP=4` |
+| **Arc B580** | 12 GB | `bmg_g21` (rebuild) | Up to ~9B (`XeBit4`) or 4B |
+| **Arc Pro B50** | 16 GB | `bmg_g21` (rebuild) | **27B dense** via [`Qwen3.8-27B-XeBit3`](https://huggingface.co/SergiioB/Qwen3.8-27B-XeBit3) (`9.23 GiB` decoder / `~14.6 GiB` vLLM total) or [`Qwen3.8-27B-XeBit3.6m`](https://huggingface.co/SergiioB/Qwen3.8-27B-XeBit3.6m) (`10.19 GiB` decoder), plus 9B–14B `XeBit4` |
+| **Arc Pro B60** | 24 GB | `bmg_g21` (rebuild) | 1× card: **`Qwen3.8-27B-XeBit3.6m`** / **`XeBit3`** with wide KV, `Gemma-4-26B-A4B` (`~15 GiB`); 2× cards (`TP=2`): `Qwen3.8-27B` / `Nanbeige4.3-33B` (`XeBit4`) |
+| **Arc Pro B65 / B70** | 32 GB | `bmg_g31` (prebuilt) | 1× card: `Qwen3.8-27B` (`XeBit4` / `XeBit3.6m` / `XeBit3` + [`DFlash2-XeBit4`](https://huggingface.co/SergiioB/Qwen3.8-27B-DFlash2-XeBit4) in [`xe-serve v0.2.0`](https://github.com/SergiioB/xe-serve/releases/tag/v0.2.0)), `Gemma-4-26B-A4B`, `Nanbeige4.3-33B`; 4× cards: MoE `EP=4` & dense `TP=4` |
