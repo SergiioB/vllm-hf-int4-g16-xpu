@@ -172,3 +172,102 @@ if mirror.is_dir():
     atomic_write(mirror/'hf_int4_kernels.cl', (root/'hf_int4_kernels.cl').read_bytes())
 print(json.dumps(meta, indent=2))
 PY
+
+# Compile and 0-spill-verify XeBit3 (xebit3_kernels.cl) into 256-GRF + 128-GRF zebins
+X3_SRC=xebit3_kernels.cl
+X3_BIN=xebit3_kernels_bmg.bin
+X3_DECODE_BIN=xebit3_kernels_decode128_bmg.bin
+rm -f "$OUTDIR/$X3_BIN" "$OUTDIR/xebit3_kernels_bmg.spv" "$OUTDIR/$X3_DECODE_BIN" "$OUTDIR/xebit3_kernels_decode128_bmg.spv" "$OUTDIR/ocloc_x3.log" "$OUTDIR/ocloc_x3_decode128.log"
+ocloc compile \
+  -file "$X3_SRC" \
+  -device "$OCLOC_DEVICE" \
+  -64 \
+  --format zebin \
+  -output xebit3_kernels_bmg \
+  -output_no_suffix \
+  -out_dir "$OUTDIR" \
+  -options "-cl-std=CL3.0 -cl-mad-enable -cl-intel-256-GRF-per-thread" \
+  >"$OUTDIR/ocloc_x3.log" 2>&1
+ocloc compile \
+  -file "$X3_SRC" \
+  -device "$OCLOC_DEVICE" \
+  -64 \
+  --format zebin \
+  -output xebit3_kernels_decode128_bmg \
+  -output_no_suffix \
+  -out_dir "$OUTDIR" \
+  -options "-cl-std=CL3.0 -cl-mad-enable" \
+  >"$OUTDIR/ocloc_x3_decode128.log" 2>&1
+if [ ! -s "$OUTDIR/$X3_BIN" ] || [ ! -s "$OUTDIR/$X3_DECODE_BIN" ]; then
+  ls -la "$OUTDIR" >&2
+  echo "ocloc did not produce both $OUTDIR/$X3_BIN and $OUTDIR/$X3_DECODE_BIN" >&2
+  exit 2
+fi
+python3 - <<'PY'
+from pathlib import Path
+import hashlib, json, os, re, struct
+root = Path('.')
+expected_x3 = {
+    'xebit3_decode_fused_m1', 'xebit3_decode_fused_had64_m1',
+    'xebit3_dpas_m8_sk4', 'xebit3_dpas_m16_sk4', 'xebit3_dpas_m32_sk4',
+    'xebit3_dpas_m64_n16_wg16', 'xebit3_dpas_m128_n16_wg8', 'xebit3_dpas_m128_n16',
+}
+def ze_info_text(payload: bytes) -> str:
+    shoff = struct.unpack_from('<Q', payload, 0x28)[0]
+    shentsize, shnum, shstrndx = struct.unpack_from('<HHH', payload, 0x3A)
+    secs = [struct.unpack_from('<IIQQQQIIQQ', payload, shoff + i * shentsize) for i in range(shnum)]
+    stro = secs[shstrndx][4]
+    for sec in secs:
+        name = payload[stro + sec[0]:payload.index(b'\0', stro + sec[0])].decode()
+        if name == '.ze_info':
+            return payload[sec[4]:sec[4] + sec[5]].decode()
+    raise SystemExit('.ze_info section not found')
+
+def parse_kernel_stats(ze_yaml: str) -> dict[str, tuple[int, int]]:
+    kblock = ze_yaml.split('kernels_misc_info:', 1)[0]
+    stats: dict[str, tuple[int, int]] = {}
+    for m in re.finditer(r'- name:\s+([A-Za-z0-9_]+)\n(.*?)(?=\n  - name:|\Z)', kblock, re.S):
+        kname, sec = m.group(1), m.group(2)
+        grf = re.search(r'grf_count:\s+(\d+)', sec)
+        spill = re.search(r'spill_size:\s+(\d+)', sec)
+        if grf:
+            stats[kname] = (int(grf.group(1)), int(spill.group(1)) if spill else 0)
+    return stats
+
+b256 = (root / 'build' / 'xebit3_kernels_bmg.bin').read_bytes()
+s256 = parse_kernel_stats(ze_info_text(b256))
+if set(s256) != expected_x3:
+    raise SystemExit(f'XeBit3 256-GRF kernel mismatch: {sorted(expected_x3 ^ set(s256))}')
+sp256 = {k: sp for k, (g, sp) in s256.items() if sp != 0}
+if sp256:
+    raise SystemExit(f'HARD 0-SPILL GATE FAILED on XeBit3 256-GRF: {sp256}')
+
+b128 = (root / 'build' / 'xebit3_kernels_decode128_bmg.bin').read_bytes()
+s128 = parse_kernel_stats(ze_info_text(b128))
+if set(s128) != expected_x3:
+    raise SystemExit(f'XeBit3 128-GRF kernel mismatch: {sorted(expected_x3 ^ set(s128))}')
+for name in ('xebit3_decode_fused_m1', 'xebit3_decode_fused_had64_m1',
+             'xebit3_dpas_m8_sk4', 'xebit3_dpas_m16_sk4', 'xebit3_dpas_m32_sk4'):
+    g, sp = s128[name]
+    if g != 128 or sp != 0:
+        raise SystemExit(f'HARD 0-SPILL GATE FAILED on XeBit3 decode128 {name}: grf={g}, spill={sp}')
+
+def atomic_write(path: Path, payload: bytes):
+    tmp = path.with_name(path.name + '.tmp')
+    tmp.write_bytes(payload)
+    os.replace(tmp, path)
+
+atomic_write(root / 'xebit3_kernels_bmg.bin', b256)
+atomic_write(root / 'xebit3_kernels_decode128_bmg.bin', b128)
+meta_x3 = {
+    'source_sha256': hashlib.sha256((root / 'xebit3_kernels.cl').read_bytes()).hexdigest(),
+    'binary_sha256': hashlib.sha256(b256).hexdigest(),
+    'binary_bytes': len(b256),
+    'decode128_binary_sha256': hashlib.sha256(b128).hexdigest(),
+    'decode128_binary_bytes': len(b128),
+    'device': os.environ.get('HF_INT4_G16_OCLOC_DEVICE', 'bmg_g31'),
+    'stats_256': s256,
+    'stats_128': s128,
+}
+print(json.dumps(meta_x3, indent=2))
+PY

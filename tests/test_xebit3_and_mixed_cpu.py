@@ -137,7 +137,7 @@ def test_xebit3_cpu_linear_matches_reference(k: int, mode: str):
 def test_xebit3_native_backend_fails_closed():
     p = quantize_pack_xebit3(torch.randn((32, 128), dtype=torch.float32))
     signs = signs_for_k(128, HAD_SEED, "cpu")
-    with pytest.raises(RuntimeError, match="native Level-Zero XeBit3 kernels are not yet shipped"):
+    with pytest.raises(RuntimeError, match="native XeBit3 preconditions not met"):
         xebit3_g16_linear(
             torch.randn((2, 128), dtype=torch.bfloat16),
             p["q_pack"], p["u_pack"], p["d_row"], signs,
