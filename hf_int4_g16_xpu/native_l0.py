@@ -13,6 +13,8 @@ _EXT = None
 _BUILD_ERROR: Exception | None = None
 _KERNEL_BIN = str(Path(__file__).resolve().parent / "native" / "hf_int4_kernels_bmg.bin")
 _DECODE_KERNEL_BIN = str(Path(__file__).resolve().parent / "native" / "hf_int4_kernels_decode128_bmg.bin")
+_XEBIT3_KERNEL_BIN = str(Path(__file__).resolve().parent / "native" / "xebit3_kernels_bmg.bin")
+_XEBIT3_DECODE_KERNEL_BIN = str(Path(__file__).resolve().parent / "native" / "xebit3_kernels_decode128_bmg.bin")
 _ADMITTED_DIGESTS: dict[tuple[int, str], str] = {}
 
 # A child of vLLM's "vllm" logger, so the message reaches vLLM's handlers in the
@@ -85,13 +87,13 @@ def dpas_surface_error(m: int, k: int, n: int, xi8_address: int = 0) -> str | No
             or block2d_surface_error("bf16 output", 0, 2 * n, m, 2 * n))
 
 
-def _admitted_module(ext, device: torch.device, binpath: str | None = None) -> str:
+def _admitted_module(ext, device: torch.device, binpath: str | None = None, is_xebit3: bool = False) -> str:
     path = binpath or kernel_bin()
     dev_idx = 0 if device.index is None else int(device.index)
     key = (dev_idx, path)
     digest = _ADMITTED_DIGESTS.get(key)
     if digest is None:
-        digest = ext.admit_module(dev_idx, path)
+        digest = ext.admit_xebit3_module(dev_idx, path) if is_xebit3 else ext.admit_module(dev_idx, path)
         _ADMITTED_DIGESTS[key] = digest
     return digest
 
@@ -104,6 +106,14 @@ def kernel_bin() -> str:
 
 def decode_kernel_bin() -> str:
     return _DECODE_KERNEL_BIN
+
+
+def xebit3_kernel_bin() -> str:
+    return _XEBIT3_KERNEL_BIN
+
+
+def xebit3_decode_kernel_bin() -> str:
+    return _XEBIT3_DECODE_KERNEL_BIN
 
 
 def native_source() -> str:
@@ -274,6 +284,121 @@ def w4a8_native(x, signs, q, u, d, bias_corr=None, had_block: int = 0):
     ext = build_extension()
     return ext.fwht_dpas_w4a8(x, signs, q, u, d, _optional_bias(bias_corr),
                               _admitted_module(ext, x.device), int(had_block))
+
+
+def validate_xebit3_native_operands(
+    x: torch.Tensor,
+    signs: torch.Tensor,
+    q: torch.Tensor,
+    u: torch.Tensor,
+    d: torch.Tensor,
+    bias_corr: torch.Tensor | None = None,
+) -> None:
+    if x.ndim != 2:
+        raise ValueError(f"native input must be rank-2, got {tuple(x.shape)}")
+    m, k = x.shape
+    tensors = tuple(t for t in (x, signs, q, u, d, bias_corr) if t is not None)
+    if not all(t.is_xpu for t in tensors):
+        raise ValueError("native operands must all be XPU tensors")
+    if not _same_device(*tensors):
+        raise ValueError("native operands must all be on the same XPU device")
+    if x.dtype != torch.bfloat16:
+        raise ValueError(f"native input dtype {x.dtype} != torch.bfloat16")
+    if signs.dtype != torch.int8:
+        raise ValueError(f"signs must be int8, got {signs.dtype}")
+    if any(not t.is_contiguous() for t in tensors):
+        raise ValueError("native operands must be contiguous")
+    if bias_corr is not None and bias_corr.dtype != torch.float32:
+        raise ValueError("bias_corr must be contiguous fp32")
+    had_block_for_k(k)
+    if k > NATIVE_K_MAX:
+        raise ValueError(f"native requires K<={NATIVE_K_MAX}, got K={k}")
+    if signs.numel() != k:
+        raise ValueError(f"signs length {signs.numel()} != K {k}")
+    if q.dtype != torch.int32 or u.dtype != torch.int16 or d.dtype != torch.float32:
+        raise ValueError(f"packed dtype mismatch: q={q.dtype} u={u.dtype} d={d.dtype}")
+    if q.ndim != 2 or u.ndim != 2 or q.shape[0] != 3 * (k // 32) or u.shape[0] * 64 != k:
+        raise ValueError(f"packed XeBit3 K mismatch for K={k}: q={tuple(q.shape)} u={tuple(u.shape)}")
+    if q.shape[1] != u.shape[1] or q.shape[1] != d.numel():
+        raise ValueError("packed q/u/d N mismatch")
+    n = int(q.shape[1])
+    if max(2 * m, n) > INT32_MAX:
+        raise ValueError(f"2*M={2*m} or N={n} does not fit int32 kernel arguments")
+    err = packed_weight_surface_error(q)
+    if err:
+        raise ValueError(err)
+    for name, t in [("x", x), ("signs", signs), ("q_pack", q), ("u_pack", u), ("d_row", d), ("bias_corr", bias_corr)]:
+        if t is not None and not _aligned16(t):
+            raise ValueError(f"{name} base pointer is not 16-byte aligned")
+
+
+def xebit3_native_unsupported_reason(
+    x: torch.Tensor,
+    n: int,
+    bias_present: bool = False,
+    signs: torch.Tensor | None = None,
+    q_pack: torch.Tensor | None = None,
+    u_pack: torch.Tensor | None = None,
+    d_row: torch.Tensor | None = None,
+    bias_corr: torch.Tensor | None = None,
+) -> str | None:
+    if not x.is_xpu:
+        return f"activation is on {x.device}, not an XPU"
+    if not x.is_contiguous():
+        return "activation is not contiguous"
+    if x.dtype != torch.bfloat16:
+        return f"activation dtype is {x.dtype}, native needs torch.bfloat16"
+    if x.ndim != 2:
+        return f"activation is rank {x.ndim}, native needs rank 2"
+    if x.shape[1] % 64:
+        return f"K={x.shape[1]} is not a multiple of 64"
+    if x.shape[1] > NATIVE_K_MAX:
+        return f"K={x.shape[1]} exceeds the native bound {NATIVE_K_MAX}"
+    if n < 16 or n % 16:
+        return f"N={n} is not a multiple of 16 that is at least 16"
+    if signs is not None and q_pack is not None and u_pack is not None and d_row is not None:
+        try:
+            validate_xebit3_native_operands(x, signs, q_pack, u_pack, d_row, bias_corr=bias_corr)
+        except (TypeError, ValueError) as e:
+            return str(e)
+    if bias_present:
+        return "the layer has a model bias (native kernels take only one bias pointer)"
+    if not (os.path.isfile(xebit3_kernel_bin()) and os.path.isfile(xebit3_decode_kernel_bin())):
+        return "XeBit3 zebin binaries are missing (run hf_int4_g16_xpu/native/build_kernels.sh)"
+    return None
+
+
+def decode_xebit3_native(x, signs, q, u, d, bias_corr=None, had_block: int = 0):
+    validate_xebit3_native_operands(x, signs, q, u, d, bias_corr=_optional_bias(bias_corr))
+    ext = build_extension()
+    return ext.decode_xebit3_fused(
+        x, signs, q, u, d, _optional_bias(bias_corr),
+        _admitted_module(ext, x.device, xebit3_decode_kernel_bin(), is_xebit3=True), int(had_block),
+    )
+
+
+def w3a8_native(x, signs, q, u, d, bias_corr=None, had_block: int = 0):
+    validate_xebit3_native_operands(x, signs, q, u, d, bias_corr=_optional_bias(bias_corr))
+    ext = build_extension()
+    return ext.fwht_dpas_w3a8(
+        x, signs, q, u, d, _optional_bias(bias_corr),
+        _admitted_module(ext, x.device, kernel_bin()),
+        _admitted_module(ext, x.device, xebit3_kernel_bin(), is_xebit3=True),
+        _admitted_module(ext, x.device, xebit3_decode_kernel_bin(), is_xebit3=True),
+        int(had_block),
+    )
+
+
+def w3a16_tile_native(x, signs, q, u, d, bias_corr=None, had_block: int = 0):
+    validate_xebit3_native_operands(x, signs, q, u, d, bias_corr=_optional_bias(bias_corr))
+    ext = build_extension()
+    return ext.digit_dpas_w3a16(
+        x, signs, q, u, d, _optional_bias(bias_corr),
+        _admitted_module(ext, x.device, kernel_bin()),
+        _admitted_module(ext, x.device, xebit3_kernel_bin(), is_xebit3=True),
+        _admitted_module(ext, x.device, xebit3_decode_kernel_bin(), is_xebit3=True),
+        int(had_block),
+    )
 
 
 def decode_native(x, signs, q, u, d, bias_corr=None, had_block: int = 0):

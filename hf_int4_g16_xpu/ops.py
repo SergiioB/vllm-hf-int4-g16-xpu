@@ -432,14 +432,34 @@ def _xebit3_linear2d_impl(
         raise ValueError(f"K={k} exceeds the safe W3A8 INT32 accumulation bound {native_l0.NATIVE_K_MAX}")
     if backend not in ("auto", "native", "triton"):
         raise ValueError(f"unknown backend {backend}")
-    if backend == "native":
-        raise RuntimeError(
-            "native Level-Zero XeBit3 kernels are not yet shipped; choose backend='auto' or 'triton'"
-        )
     if bias_corr is not None and env_biascorr_mode() == "off":
         bias_corr = None
     if m == 0:
         return torch.empty((0, n), device=x.device, dtype=x.dtype)
+
+    unsupported = native_l0.xebit3_native_unsupported_reason(
+        x, n, bias_present=bias is not None,
+        signs=signs, q_pack=q_pack, u_pack=u_pack, d_row=d_row, bias_corr=bias_corr,
+    )
+    native_ok = unsupported is None
+    use_native = backend == "native" or (backend == "auto" and native_ok)
+    if backend == "native" and not native_ok:
+        raise RuntimeError(
+            "native XeBit3 preconditions not met "
+            f"(dtype={x.dtype}, contiguous={x.is_contiguous()}, M={m}, N={n}, K={k}, "
+            f"model_bias={bias is not None}): {unsupported}; choose backend='triton' explicitly"
+        )
+    if use_native:
+        if mode == "w3a16":
+            if m == 1:
+                return native_l0.decode_xebit3_native(x, signs, q_pack, u_pack, d_row, bias_corr, had_block=had_block)
+            return native_l0.w3a16_tile_native(x, signs, q_pack, u_pack, d_row, bias_corr, had_block=had_block)
+        return native_l0.w3a8_native(x, signs, q_pack, u_pack, d_row, bias_corr, had_block=had_block)
+    elif backend == "auto" and x.device.type == "xpu":
+        native_l0.log_triton_fallback_once(
+            ("xebit3", mode, n, k, str(x.dtype)), f"xebit3 mode={mode}, N={n}, K={k}: {unsupported}"
+        )
+
     if x.device.type == "cpu":
         return _xebit3_cpu_reference(x, q_pack, u_pack, d_row, signs, bias, bias_corr, mode, had_block)
     if mode == "w3a16":
